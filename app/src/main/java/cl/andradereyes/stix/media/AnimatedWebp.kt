@@ -77,6 +77,88 @@ object AnimatedWebp {
         return out.toByteArray()
     }
 
+    /** Un cuadro leído de un WebP animado, como imagen WebP suelta que Android sabe abrir. */
+    class SourceFrame(
+        val webp: ByteArray,
+        val x: Int,
+        val y: Int,
+        val w: Int,
+        val h: Int,
+        val durationMs: Int,
+        /** Se pinta encima de lo que había (si no, reemplaza su rectángulo). */
+        val blend: Boolean,
+        /** Al pasar al siguiente cuadro, su rectángulo vuelve a quedar transparente. */
+        val dispose: Boolean,
+    )
+
+    class Animation(val width: Int, val height: Int, val frames: List<SourceFrame>)
+
+    /** Lee un WebP animado; null si es un WebP fijo o no se entiende. */
+    fun read(bytes: ByteArray): Animation? = runCatching {
+        val chunks = parseChunks(bytes)
+        val vp8x = chunks.firstOrNull { it.fourcc == "VP8X" } ?: return null
+        if (vp8x.data.size < 10 || vp8x.data[0].toInt() and 0x02 == 0) return null
+        val width = u24(vp8x.data, 4) + 1
+        val height = u24(vp8x.data, 7) + 1
+        val frames = chunks.filter { it.fourcc == "ANMF" && it.data.size > 16 }.map { anmf ->
+            val d = anmf.data
+            val w = u24(d, 6) + 1
+            val h = u24(d, 9) + 1
+            val flags = d[15].toInt()
+            val sub = parseSubChunks(d, 16)
+            SourceFrame(
+                webp = standalone(sub, w, h),
+                x = u24(d, 0) * 2,
+                y = u24(d, 3) * 2,
+                w = w,
+                h = h,
+                durationMs = u24(d, 12),
+                blend = flags and 0x02 == 0,
+                dispose = flags and 0x01 != 0,
+            )
+        }
+        if (frames.size < 2) null else Animation(width, height, frames)
+    }.getOrNull()
+
+    private fun parseSubChunks(b: ByteArray, from: Int): List<Chunk> {
+        val out = mutableListOf<Chunk>()
+        var p = from
+        while (p + 8 <= b.size) {
+            val size = le32(b, p + 4)
+            val start = p + 8
+            if (size < 0 || start + size > b.size) break
+            out += Chunk(String(b, p, 4, Charsets.US_ASCII), b.copyOfRange(start, start + size))
+            p = start + size + (size and 1)
+        }
+        return out
+    }
+
+    /** Arma un WebP fijo con los datos de imagen de un cuadro. */
+    private fun standalone(sub: List<Chunk>, w: Int, h: Int): ByteArray {
+        val alph = sub.firstOrNull { it.fourcc == "ALPH" }
+        val image = sub.first { it.fourcc == "VP8 " || it.fourcc == "VP8L" }
+        val body = ByteArrayOutputStream()
+        if (alph != null && image.fourcc == "VP8 ") {
+            val vp8x = ByteArray(10)
+            vp8x[0] = 0x10
+            put24(vp8x, 4, w - 1)
+            put24(vp8x, 7, h - 1)
+            writeChunk(body, "VP8X", vp8x)
+            writeChunk(body, "ALPH", alph.data)
+        }
+        writeChunk(body, image.fourcc, image.data)
+        val bytes = body.toByteArray()
+        val out = ByteArrayOutputStream(bytes.size + 12)
+        out.write("RIFF".toByteArray(Charsets.US_ASCII))
+        out.write(le32Bytes(bytes.size + 4))
+        out.write("WEBP".toByteArray(Charsets.US_ASCII))
+        out.write(bytes)
+        return out.toByteArray()
+    }
+
+    private fun u24(b: ByteArray, o: Int): Int =
+        (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8) or ((b[o + 2].toInt() and 0xFF) shl 16)
+
     private fun writeChunk(out: ByteArrayOutputStream, fourcc: String, data: ByteArray) {
         out.write(fourcc.toByteArray(Charsets.US_ASCII))
         out.write(le32Bytes(data.size))

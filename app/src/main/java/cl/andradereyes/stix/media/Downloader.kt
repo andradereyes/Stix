@@ -190,15 +190,23 @@ object Downloader {
             "og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream",
             "og:image:secure_url", "og:image", "twitter:image",
         )
-        val found = order.firstNotNullOfOrNull { tags[it] } ?: return null
+        // Las listas de streaming (HLS, DASH) no se pueden abrir como archivo: mejor la imagen.
+        val found = order.firstNotNullOfOrNull { key -> tags[key]?.takeUnless(::isStreamList) } ?: return null
         return URL(base, found).toString()
+    }
+
+    private fun isStreamList(url: String): Boolean {
+        val path = url.substringBefore('?').lowercase()
+        return path.endsWith(".m3u8") || path.endsWith(".mpd")
     }
 
     private fun download(url: String, dir: File, onProgress: (Float) -> Unit): File {
         val conn = open(url, UA_BROWSER)
         try {
             val type = conn.contentType?.lowercase() ?: ""
-            if (type.contains("html")) throw UserError("Ese link no lleva a un video o una imagen")
+            if (type.contains("html") || type.contains("mpegurl") || type.contains("dash+xml")) {
+                throw UserError("Ese link no lleva a un video o una imagen")
+            }
             val length = conn.contentLengthLong
             if (length > MAX_BYTES) throw UserError("El archivo es demasiado grande")
             val file = File(dir, "in_${System.currentTimeMillis()}")

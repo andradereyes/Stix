@@ -4,13 +4,20 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.ImageDecoder
 import android.graphics.Movie
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import cl.andradereyes.stix.UserError
 import java.io.File
+import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.min
 
-/** Algo de donde sacar fotogramas: foto, GIF o video. */
+/** Algo de donde sacar fotogramas: foto, GIF, WebP animado o video. */
 interface FrameSource : AutoCloseable {
     val width: Int
     val height: Int
@@ -23,10 +30,18 @@ interface FrameSource : AutoCloseable {
 
     /**
      * Fotogramas de varios momentos (ms, en orden creciente), de lado mayor cercano a [maxSide].
-     * Si [onFrame] devuelve false, se detiene. El bitmap puede reutilizarse después de la llamada.
+     * Si [onFrame] devuelve false o [cancelled] da true, se detiene.
+     * El bitmap puede reutilizarse después de la llamada.
      */
-    fun framesAt(timesMs: List<Long>, maxSide: Int, onFrame: (Int, Bitmap) -> Boolean) {
-        for ((i, t) in timesMs.withIndex()) if (!onFrame(i, frameAt(t))) return
+    fun framesAt(
+        timesMs: List<Long>,
+        maxSide: Int,
+        cancelled: () -> Boolean = { false },
+        onFrame: (Int, Bitmap) -> Boolean,
+    ) {
+        for ((i, t) in timesMs.withIndex()) {
+            if (cancelled() || !onFrame(i, frameAt(t))) return
+        }
     }
 
     /** Archivo de video con su pista de sonido, si la tiene. */
@@ -34,6 +49,9 @@ interface FrameSource : AutoCloseable {
 
     override fun close() {}
 }
+
+/** Lado mayor con que se guardan los fotogramas de fuentes animadas que no son video. */
+private const val ANIM_SIDE = 720
 
 class StillSource(private val bitmap: Bitmap) : FrameSource {
     override val width = bitmap.width
@@ -43,16 +61,47 @@ class StillSource(private val bitmap: Bitmap) : FrameSource {
 }
 
 class VideoSource(private val file: File) : FrameSource {
-    private val mmr = MediaMetadataRetriever().apply { setDataSource(file.absolutePath) }
+    private val mmr = MediaMetadataRetriever()
     override val audioFile: File? by lazy { file.takeIf { AudioClip.hasAudio(it) } }
-    override val durationMs: Long =
-        mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-    private val first: Bitmap = grab(0)
-        ?: grab(100)
-        ?: runCatching { mmr.getFrameAtIndex(0) }.getOrNull()?.let(::shrink)
-        ?: throw UserError("No pude leer ese video (${describe(file)})")
+    override val durationMs: Long
+    private val first: Bitmap
+    private val rotation: Int
+
+    init {
+        try {
+            mmr.setDataSource(file.absolutePath)
+            durationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                ?.takeIf { it > 0 }
+                ?: extractorDurationMs(file)
+            rotation = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            first = grab(0)
+                ?: grab(100)
+                ?: runCatching { mmr.getFrameAtIndex(0) }.getOrNull()?.let(::shrink)
+                ?: throw UserError("No pude leer ese video (${describe(file)})")
+        } catch (e: Throwable) {
+            runCatching { mmr.release() }
+            throw e
+        }
+    }
+
     override val width = first.width
     override val height = first.height
+
+    /** Algunos WebM y MP4 fragmentados no dicen su duración en los metadatos. */
+    private fun extractorDurationMs(file: File): Long {
+        val ex = MediaExtractor()
+        return try {
+            ex.setDataSource(file.absolutePath)
+            (0 until ex.trackCount).maxOfOrNull { i ->
+                val f = ex.getTrackFormat(i)
+                if (f.containsKey(MediaFormat.KEY_DURATION)) f.getLong(MediaFormat.KEY_DURATION) / 1000 else 0L
+            } ?: 0L
+        } catch (_: Exception) {
+            0L
+        } finally {
+            ex.release()
+        }
+    }
 
     /** Prueba varios métodos: algunos teléfonos fallan con uno y no con otro. */
     private fun grab(ms: Long): Bitmap? {
@@ -80,20 +129,22 @@ class VideoSource(private val file: File) : FrameSource {
     override fun frameAt(ms: Long): Bitmap =
         grab(ms.coerceIn(0L, max(0L, durationMs - 1))) ?: first
 
-    private val rotation: Int =
-        mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-
     /** Si la lectura de una pasada falla en este teléfono, sigue fotograma por fotograma. */
     @Volatile
     private var sequentialFailed = false
 
-    override fun framesAt(timesMs: List<Long>, maxSide: Int, onFrame: (Int, Bitmap) -> Boolean) {
+    override fun framesAt(
+        timesMs: List<Long>,
+        maxSide: Int,
+        cancelled: () -> Boolean,
+        onFrame: (Int, Bitmap) -> Boolean,
+    ) {
         var done = 0
         var stopped = false
         var callerError: Throwable? = null
         if (!sequentialFailed) {
             runCatching {
-                VideoFrames.read(file, timesMs, min(maxSide, MAX_SIDE), rotation) { i, b ->
+                VideoFrames.read(file, timesMs, min(maxSide, MAX_SIDE), rotation, cancelled) { i, b ->
                     done = i + 1
                     try {
                         onFrame(i, b).also { if (!it) stopped = true }
@@ -106,7 +157,9 @@ class VideoSource(private val file: File) : FrameSource {
         }
         callerError?.let { throw it }
         if (stopped) return
-        for (i in done until timesMs.size) if (!onFrame(i, frameAt(timesMs[i]))) return
+        for (i in done until timesMs.size) {
+            if (cancelled() || !onFrame(i, frameAt(timesMs[i]))) return
+        }
     }
 
     override fun close() {
@@ -119,19 +172,68 @@ class VideoSource(private val file: File) : FrameSource {
 }
 
 @Suppress("DEPRECATION")
-class GifSource(bytes: ByteArray) : FrameSource {
-    private val movie: Movie = Movie.decodeByteArray(bytes, 0, bytes.size) ?: throw UserError("No pude leer ese GIF")
-    override val width = max(1, movie.width())
-    override val height = max(1, movie.height())
+class GifSource(file: File) : FrameSource {
+    private val movie: Movie = file.inputStream().buffered().use { Movie.decodeStream(it) }
+        ?: throw UserError("No pude leer ese GIF")
+    private val scale = min(1f, ANIM_SIDE.toFloat() / max(1, max(movie.width(), movie.height())))
+    override val width = max(1, (movie.width() * scale).toInt())
+    override val height = max(1, (movie.height() * scale).toInt())
     override val durationMs = movie.duration().toLong()
     private val buffer = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-    private val canvas = Canvas(buffer)
+    private val canvas = Canvas(buffer).apply { scale(scale, scale) }
 
     override fun frameAt(ms: Long): Bitmap {
         buffer.eraseColor(0)
         movie.setTime(if (durationMs > 0) (ms % durationMs).toInt() else 0)
         movie.draw(canvas, 0f, 0f)
         return buffer
+    }
+}
+
+/** WebP animado (stickers de Telegram, GIFs de algunas páginas): arma cada cuadro sobre un lienzo. */
+class WebpSource(private val anim: AnimatedWebp.Animation) : FrameSource {
+    private val scale = min(1f, ANIM_SIDE.toFloat() / max(anim.width, anim.height))
+    override val width = max(1, (anim.width * scale).toInt())
+    override val height = max(1, (anim.height * scale).toInt())
+    private val durations = anim.frames.map { if (it.durationMs <= 10) 100 else it.durationMs }
+    private val starts = durations.runningFold(0L) { acc, d -> acc + d }
+    override val durationMs = starts.last()
+    private val buffer = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    private val canvas = Canvas(buffer).apply { scale(scale, scale) }
+    private val clear = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR) }
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private var current = -1
+
+    override fun frameAt(ms: Long): Bitmap {
+        val t = if (durationMs > 0) ms.mod(durationMs) else 0L
+        val target = (starts.indexOfLast { it <= t }).coerceIn(0, anim.frames.size - 1)
+        if (target < current) {
+            buffer.eraseColor(0)
+            current = -1
+        }
+        while (current < target) {
+            if (current >= 0) {
+                val prev = anim.frames[current]
+                if (prev.dispose) canvas.drawRect(rectOf(prev), clear)
+            }
+            current++
+            draw(anim.frames[current])
+        }
+        return buffer
+    }
+
+    private fun rectOf(f: AnimatedWebp.SourceFrame) =
+        RectF(f.x.toFloat(), f.y.toFloat(), (f.x + f.w).toFloat(), (f.y + f.h).toFloat())
+
+    private fun draw(f: AnimatedWebp.SourceFrame) {
+        val bmp = runCatching {
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(f.webp))) { d, _, _ ->
+                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+        }.getOrNull() ?: return
+        if (!f.blend) canvas.drawRect(rectOf(f), clear)
+        canvas.drawBitmap(bmp, null, rectOf(f), paint)
+        bmp.recycle()
     }
 }
 
@@ -145,15 +247,17 @@ object Sources {
         fun ascii(offset: Int, len: Int) = String(head, offset, len, Charsets.US_ASCII)
 
         val isGif = ascii(0, 4) == "GIF8"
+        val isWebp = ascii(0, 4) == "RIFF" && ascii(8, 4) == "WEBP"
         val isMp4Family = ascii(4, 4) == "ftyp"
         val isImageBrand = isMp4Family && ascii(8, 4).lowercase() in IMAGE_BRANDS
         val isWebm = head[0] == 0x1A.toByte() && head[1] == 0x45.toByte() && head[2] == 0xDF.toByte()
 
         return when {
             isGif -> {
-                val gif = GifSource(file.readBytes())
+                val gif = GifSource(file)
                 if (gif.durationMs > 0) gif else StillSource(gif.frameAt(0).copy(Bitmap.Config.ARGB_8888, false))
             }
+            isWebp -> AnimatedWebp.read(file.readBytes())?.let { WebpSource(it) } ?: StillSource(decodeStill(file))
             (isMp4Family && !isImageBrand) || isWebm -> VideoSource(file)
             else -> runCatching { StillSource(decodeStill(file)) }
                 .getOrElse { runCatching { VideoSource(file) }.getOrElse { throw UserError("No reconozco ese archivo") } }

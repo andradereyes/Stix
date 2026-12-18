@@ -174,6 +174,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     private var clipJob: Job? = null
     private var playJob: Job? = null
     private var realJob: Job? = null
+    private var filmstripJob: Job? = null
 
     private fun busy(label: String, progress: Float? = null) =
         _state.update { it.copy(busy = Busy(label, progress)) }
@@ -249,13 +250,16 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     // ---------- Editor ----------
 
     private fun loadFilmstrip(source: FrameSource) {
-        viewModelScope.launch {
+        filmstripJob?.cancel()
+        filmstripJob = viewModelScope.launch {
             val thumbs = withContext(Dispatchers.Default) {
                 sourceLock.withLock {
                     val n = 8
-                    List(n) { i -> StickerRenderer.thumb(source.frameAt(source.durationMs * i / n), 160) }
+                    runCatching {
+                        List(n) { i -> StickerRenderer.thumb(source.frameAt(source.durationMs * i / n), 160) }
+                    }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                 }
-            }
+            } ?: return@launch
             updateEditor(source) { it.copy(filmstrip = thumbs) }
         }
     }
@@ -364,8 +368,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         previewJob?.cancel()
         previewJob = viewModelScope.launch {
             val bmp = withContext(Dispatchers.Default) {
-                sourceLock.withLock { ed.source.frameAt(ms).copy(Bitmap.Config.ARGB_8888, false) }
-            }
+                sourceLock.withLock {
+                    runCatching { ed.source.frameAt(ms).copy(Bitmap.Config.ARGB_8888, false) }
+                        .onFailure { if (it is CancellationException) throw it }
+                        .getOrNull()
+                }
+            } ?: return@launch
             updateEditor(ed.source) { it.copy(preview = bmp, previewMs = ms) }
             scheduleReal()
         }
@@ -442,33 +450,42 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 val job = coroutineContext[Job]
                 val out = ArrayList<Bitmap>(n)
                 sourceLock.withLock {
-                    ed.source.framesAt(times, PREVIEW_SIDE) { i, b ->
-                        out += StickerRenderer.thumb(b, PREVIEW_SIDE)
-                        if (i % 4 == 3) updateEditor(ed.source) { it.copy(playProgress = (i + 1f) / n) }
-                        job?.isActive != false
-                    }
+                    runCatching {
+                        ed.source.framesAt(times, PREVIEW_SIDE, { job?.isActive == false }) { i, b ->
+                            out += StickerRenderer.thumb(b, PREVIEW_SIDE)
+                            if (i % 4 == 3) updateEditor(ed.source) { it.copy(playProgress = (i + 1f) / n) }
+                            job?.isActive != false
+                        }
+                    }.onFailure { if (it is CancellationException) throw it }
                 }
                 ensureActive()
-                out
+                out.takeIf { it.size >= 2 }
             }
+            if (forward == null) {
+                updateEditor(ed.source) { it.copy(loadingPlayback = false) }
+                showMessage("No pude preparar la vista previa")
+                return@launch
+            }
+            val m = forward.size
+            val shownTimes = times.take(m)
             val (frames, frameTimes) = withContext(Dispatchers.Default) {
                 when (loop) {
-                    LoopMode.NORMAL -> forward to times
+                    LoopMode.NORMAL -> forward to shownTimes
                     LoopMode.BOOMERANG -> {
-                        val back = forward.subList(1, n - 1).asReversed()
-                        val backTimes = times.subList(1, n - 1).asReversed()
-                        (forward + back) to (times + backTimes)
+                        val back = forward.subList(1, m - 1).asReversed()
+                        val backTimes = shownTimes.subList(1, m - 1).asReversed()
+                        (forward + back) to (shownTimes + backTimes)
                     }
                     LoopMode.CROSSFADE -> {
-                        val fade = StickerRenderer.fadeFrames(n)
+                        val fade = StickerRenderer.fadeFrames(m)
                         val blended = forward.mapIndexed { i, b ->
-                            val k = i - (n - fade)
+                            val k = i - (m - fade)
                             if (k < 0) b
                             else b.copy(Bitmap.Config.ARGB_8888, true).also {
                                 StickerRenderer.blendInto(it, forward[0], (k + 1f) / (fade + 1f))
                             }
                         }
-                        blended to times
+                        blended to shownTimes
                     }
                 }
             }
@@ -503,6 +520,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         clipJob?.cancel()
         playJob?.cancel()
         realJob?.cancel()
+        filmstripJob?.cancel()
         _state.update { it.copy(editor = null) }
         viewModelScope.launch(Dispatchers.Default) { sourceLock.withLock { ed.source.close() } }
     }

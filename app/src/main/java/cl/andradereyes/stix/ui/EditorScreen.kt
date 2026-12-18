@@ -5,7 +5,22 @@ import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.drawable.AnimatedImageDrawable
 import android.media.MediaPlayer
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.material.icons.rounded.CropRotate
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -187,7 +202,8 @@ fun EditorScreen(
     // Reproducción dentro del editor, con el sonido elegido.
     var playing by remember(ed.source) { mutableStateOf(false) }
     var frame by remember(ed.source) { mutableIntStateOf(0) }
-    var soundSheet by remember { mutableStateOf(false) }
+    var soundMenu by remember { mutableStateOf(false) }
+    var tray by remember(ed.source) { mutableStateOf<Tray?>(null) }
     val frames = ed.playFrames
     val animatedMode = ed.animatedMode
     val range = ed.soundRange
@@ -244,7 +260,7 @@ fun EditorScreen(
     val showReal = playing && realDrawable != null
     var tick by remember { mutableLongStateOf(0L) }
     LaunchedEffect(showReal, realDrawable) {
-        if (!showReal || realDrawable == null) return@LaunchedEffect
+        if (!showReal) return@LaunchedEffect
         realDrawable.start()
         try {
             while (true) withFrameMillis { tick = it }
@@ -348,7 +364,7 @@ fun EditorScreen(
                             }
                         }
                 ) {
-                    if (showReal && realDrawable != null && tick > 0L) {
+                    if (showReal && tick > 0L) {
                         realDrawable.setBounds(0, 0, size.width.toInt(), size.height.toInt())
                         drawIntoCanvas { realDrawable.draw(it.nativeCanvas) }
                     } else {
@@ -405,6 +421,24 @@ fun EditorScreen(
                     }
                 }
 
+                // Encuadre, deshacer y rehacer: lo que cambia la imagen vive en el lienzo.
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.55f),
+                    contentColor = Color.White,
+                    modifier = Modifier.align(Alignment.BottomStart).padding(12.dp),
+                ) {
+                    Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        CapsuleButton(Icons.Rounded.CropRotate, "Encuadre", on = tray == Tray.FRAME) {
+                            tray = if (tray == Tray.FRAME) null else Tray.FRAME
+                        }
+                        CapsuleButton(Icons.AutoMirrored.Rounded.Undo, "Deshacer", enabled = index > 0) { jump(index - 1) }
+                        CapsuleButton(Icons.AutoMirrored.Rounded.Redo, "Rehacer", enabled = index < history.size - 1) {
+                            jump(index + 1)
+                        }
+                    }
+                }
+
                 // Play / pausa para ver (y oír) cómo queda.
                 if (animatedMode || range != null) {
                     // Mientras se prepara la vista previa, un anillo se va llenando alrededor del play.
@@ -451,57 +485,64 @@ fun EditorScreen(
         }
     }
 
-    val tools: @Composable () -> Unit = {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
+    // Tarjeta del tramo: lo que cambia el tiempo (y el sonido) vive aquí.
+    val clipCard: @Composable () -> Unit = {
+        val c = MaterialTheme.colorScheme
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = c.surfaceContainerLow,
+            border = BorderStroke(1.dp, c.outlineVariant),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
         ) {
-            Tool(Icons.Rounded.FitScreen, "Ajustar") { commit(Transform(rotation = shown.rotation, flip = shown.flip)) }
-            Tool(Icons.Rounded.Crop, "Llenar") {
-                commit(shown.copy(scale = max(w, h).toFloat() / max(1, min(w, h)), offsetX = 0f, offsetY = 0f))
-            }
-            Tool(Icons.AutoMirrored.Rounded.RotateRight, "Girar") {
-                commit(shown.copy(rotation = (((shown.rotation / 90f).roundToInt() + 1) * 90 % 360).toFloat()))
-            }
-            Tool(Icons.Rounded.Flip, "Voltear") { commit(shown.copy(flip = !shown.flip)) }
-            Tool(Icons.AutoMirrored.Rounded.Undo, "Deshacer", enabled = index > 0) { jump(index - 1) }
-            Tool(Icons.AutoMirrored.Rounded.Redo, "Rehacer", enabled = index < history.size - 1) { jump(index + 1) }
-        }
-    }
-
-    // Tiempo: bucle + sonido + tira de fotogramas + rango (animado) o fotograma elegido (fijo).
-    val timeline: @Composable () -> Unit = {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-            ) {
-                if (animatedMode) {
-                    LoopChip(Icons.AutoMirrored.Rounded.ArrowForward, "Normal", ed.loop == LoopMode.NORMAL) {
-                        onLoop(LoopMode.NORMAL)
-                    }
-                    LoopChip(Icons.Rounded.SwapHoriz, "Bumerán", ed.loop == LoopMode.BOOMERANG) {
-                        onLoop(LoopMode.BOOMERANG)
-                    }
-                    LoopChip(Icons.Rounded.Gradient, "Fundido", ed.loop == LoopMode.CROSSFADE) {
-                        onLoop(LoopMode.CROSSFADE)
+            Column(Modifier.padding(horizontal = 6.dp, vertical = 14.dp)) {
+                AnimatedVisibility(tray == Tray.FRAME) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    ) {
+                        Tool(Icons.Rounded.FitScreen, "Ajustar") { commit(Transform(rotation = shown.rotation, flip = shown.flip)) }
+                        Tool(Icons.Rounded.Crop, "Llenar") {
+                            commit(shown.copy(scale = max(w, h).toFloat() / max(1, min(w, h)), offsetX = 0f, offsetY = 0f))
+                        }
+                        Tool(Icons.AutoMirrored.Rounded.RotateRight, "Girar") {
+                            commit(shown.copy(rotation = (((shown.rotation / 90f).roundToInt() + 1) * 90 % 360).toFloat()))
+                        }
+                        Tool(Icons.Rounded.Flip, "Voltear") { commit(shown.copy(flip = !shown.flip)) }
                     }
                 }
-                SoundChip(ed.sound.mode) { soundSheet = true }
-            }
 
-            if (ed.canAnimate) {
                 val totalS = ed.source.durationMs / 1000f
-                if (ed.animated) {
+                val actionsSound: @Composable RowScope.() -> Unit = {
+                    SoundButton(
+                        mode = ed.sound.mode,
+                        hasVideoSound = ed.videoAudio != null,
+                        expanded = soundMenu,
+                        onExpand = { soundMenu = it },
+                        onPick = { choice ->
+                            soundMenu = false
+                            playing = false
+                            when (choice) {
+                                SoundMode.NONE -> onSoundOff()
+                                SoundMode.VIDEO -> onSoundVideo()
+                                SoundMode.FILE -> onPickSound()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                if (animatedMode) {
                     val maxLen = StickerRenderer.maxClipMs(ed.loop) / 1000f
                     var range2 by remember(ed.source, ed.loop) {
                         mutableStateOf(ed.startMs / 1000f..ed.endMs / 1000f)
                     }
                     val clip = range2.endInclusive - range2.start
-                    MotionRow(ed, (clip * 1000).toLong(), onMotion = {
-                        playing = false
-                        onMotion(it)
-                    })
+                    AnimatedVisibility(tray == Tray.MOTION) {
+                        MotionRow(ed, (clip * 1000).toLong(), onMotion = {
+                            playing = false
+                            onMotion(it)
+                        })
+                    }
                     val limit = ed.maxMsFor(ed.motion) / 1000f
                     val cutFrom = min(range2.endInclusive, range2.start + limit)
                     Filmstrip(
@@ -526,51 +567,79 @@ fun EditorScreen(
                             onRange((range2.start * 1000).toLong(), (range2.endInclusive * 1000).toLong())
                         },
                         valueRange = 0f..totalS,
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    )
+                    HandleLabels(
+                        start = range2.start / totalS,
+                        end = range2.endInclusive / totalS,
+                        startText = fmt(range2.start),
+                        endText = fmt(range2.endInclusive),
                     )
                     val loopFactor = if (ed.loop == LoopMode.BOOMERANG) 2 else 1
-                    TimeLabels(
-                        left = playheadMs?.let { "▶ ${fmt(it / 1000f)}" }
-                            ?: "${fmt(range2.start)} – ${fmt(range2.endInclusive)}",
-                        right = "${fmt(min(clip, limit) * loopFactor)} / ${fmt(limit * loopFactor)}",
-                        rightColor = if (clip > limit + 0.05f) MaterialTheme.colorScheme.secondary else null,
+                    LengthLabel(
+                        len = min(clip, limit) * loopFactor,
+                        max = limit * loopFactor,
+                        capped = clip > limit + 0.05f,
                     )
-                } else {
-                    var pos by remember(ed.source) { mutableFloatStateOf(ed.previewMs / 1000f) }
-                    Filmstrip(ed.filmstrip, marker = pos / totalS)
-                    if (ed.sound.mode == SoundMode.VIDEO) {
-                        val len = (range?.second ?: 0L) / 1000f
-                        Wave(ed.sound.envelope, start = pos / totalS, end = min(1f, (pos + len) / totalS))
-                    }
-                    Slider(
-                        value = pos,
-                        onValueChange = {
-                            pos = it
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 8.dp).padding(top = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        LoopButton(ed.loop, Modifier.weight(1f)) {
                             playing = false
-                        },
-                        onValueChangeFinished = { onFrame((pos * 1000).toLong()) },
-                        valueRange = 0f..totalS,
-                    )
-                    TimeLabels(left = fmt(pos), right = fmt(totalS))
+                            onLoop(LoopMode.entries[(ed.loop.ordinal + 1) % LoopMode.entries.size])
+                        }
+                        actionsSound()
+                        MotionButton(ed, open = tray == Tray.MOTION, modifier = Modifier.weight(1f)) {
+                            tray = if (tray == Tray.MOTION) null else Tray.MOTION
+                        }
+                    }
+                } else {
+                    if (ed.canAnimate) {
+                        var pos by remember(ed.source) { mutableFloatStateOf(ed.previewMs / 1000f) }
+                        Filmstrip(ed.filmstrip, marker = pos / totalS)
+                        if (ed.sound.mode == SoundMode.VIDEO) {
+                            val len = (range?.second ?: 0L) / 1000f
+                            Wave(ed.sound.envelope, start = pos / totalS, end = min(1f, (pos + len) / totalS))
+                        }
+                        Slider(
+                            value = pos,
+                            onValueChange = {
+                                pos = it
+                                playing = false
+                            },
+                            onValueChangeFinished = { onFrame((pos * 1000).toLong()) },
+                            valueRange = 0f..totalS,
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                        )
+                        HandleLabels(start = pos / totalS, end = null, startText = fmt(pos), endText = null)
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 8.dp).padding(top = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Row(Modifier.fillMaxWidth(0.34f)) { actionsSound() }
+                    }
                 }
-            }
 
-            // Audio aparte: se arrastra la onda para elegir qué parte suena.
-            if (ed.sound.mode == SoundMode.FILE && range != null && ed.sound.durationMs > 0) {
-                val total = ed.sound.durationMs.toFloat()
-                Wave(
-                    ed.sound.envelope,
-                    start = range.first / total,
-                    end = (range.first + range.second) / total,
-                    tall = true,
-                    onDrag = { fraction ->
-                        playing = false
-                        onSoundOffset((ed.sound.offsetMs + fraction * total).toLong())
-                    },
-                )
-                TimeLabels(
-                    left = "${fmt(range.first / 1000f)} – ${fmt((range.first + range.second) / 1000f)}",
-                    right = fmt(total / 1000f),
-                )
+                // Audio aparte: se arrastra la onda para elegir qué parte suena.
+                if (ed.sound.mode == SoundMode.FILE && range != null && ed.sound.durationMs > 0) {
+                    val total = ed.sound.durationMs.toFloat()
+                    Wave(
+                        ed.sound.envelope,
+                        start = range.first / total,
+                        end = (range.first + range.second) / total,
+                        tall = true,
+                        onDrag = { fraction ->
+                            playing = false
+                            onSoundOffset((ed.sound.offsetMs + fraction * total).toLong())
+                        },
+                    )
+                    TimeLabels(
+                        left = "${fmt(range.first / 1000f)} – ${fmt((range.first + range.second) / 1000f)}",
+                        right = fmt(total / 1000f),
+                    )
+                }
             }
         }
     }
@@ -590,8 +659,7 @@ fun EditorScreen(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         topBar()
-                        tools()
-                        timeline()
+                        clipCard()
                         Spacer(Modifier.height(16.dp))
                     }
                 }
@@ -599,30 +667,11 @@ fun EditorScreen(
                 Column(Modifier.fillMaxSize()) {
                     topBar()
                     canvas(Modifier.weight(1f).fillMaxWidth())
-                    tools()
-                    Spacer(Modifier.height(14.dp))
-                    timeline()
+                    clipCard()
                     Spacer(Modifier.height(16.dp))
                 }
             }
         }
-    }
-
-    if (soundSheet) {
-        SoundSheet(
-            mode = ed.sound.mode,
-            hasVideoSound = ed.videoAudio != null,
-            onPick = { choice ->
-                soundSheet = false
-                playing = false
-                when (choice) {
-                    SoundMode.NONE -> onSoundOff()
-                    SoundMode.VIDEO -> onSoundVideo()
-                    SoundMode.FILE -> onPickSound()
-                }
-            },
-            onDismiss = { soundSheet = false },
-        )
     }
 }
 
@@ -636,106 +685,232 @@ private fun rememberPlayer(file: File?): MediaPlayer? {
     return player
 }
 
-@Composable
-private fun LoopChip(icon: ImageVector, label: String, selected: Boolean, onClick: () -> Unit) {
-    FilterChip(
-        selected = selected,
-        onClick = onClick,
-        label = { Icon(icon, contentDescription = label, modifier = Modifier.size(18.dp)) },
-        shape = CircleShape,
-    )
-}
+private enum class Tray { FRAME, MOTION }
 
 @Composable
-private fun SoundChip(mode: SoundMode, onClick: () -> Unit) {
-    val on = mode != SoundMode.NONE
-    FilterChip(
-        selected = on,
-        onClick = onClick,
-        leadingIcon = {
-            Icon(
-                if (on) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
-                contentDescription = "Sonido",
-                modifier = Modifier.size(18.dp),
-            )
-        },
-        label = {
-            when (mode) {
-                SoundMode.NONE -> Unit
-                SoundMode.VIDEO -> Text("Video")
-                SoundMode.FILE -> Text("Audio")
-            }
-        },
-        shape = CircleShape,
-        colors = FilterChipDefaults.filterChipColors(
-            selectedContainerColor = MaterialTheme.colorScheme.tertiary,
-            selectedLabelColor = MaterialTheme.colorScheme.onTertiary,
-            selectedLeadingIconColor = MaterialTheme.colorScheme.onTertiary,
-        ),
-    )
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SoundSheet(mode: SoundMode, hasVideoSound: Boolean, onPick: (SoundMode) -> Unit, onDismiss: () -> Unit) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
-    ) {
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Column(Modifier.widthIn(max = 480.dp)) {
-                SoundOption(Icons.AutoMirrored.Rounded.VolumeOff, "Sin sonido", mode == SoundMode.NONE) {
-                    onPick(SoundMode.NONE)
-                }
-                SoundOption(Icons.Rounded.Movie, "Del video", mode == SoundMode.VIDEO, enabled = hasVideoSound) {
-                    onPick(SoundMode.VIDEO)
-                }
-                SoundOption(Icons.Rounded.LibraryMusic, "Elegir audio", mode == SoundMode.FILE) {
-                    onPick(SoundMode.FILE)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SoundOption(
+private fun CapsuleButton(
     icon: ImageVector,
     label: String,
-    selected: Boolean,
+    on: Boolean = false,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val c = MaterialTheme.colorScheme
-    Row(
+    Box(
         Modifier
-            .fillMaxWidth()
-            .padding(vertical = 3.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .then(if (selected) Modifier.background(c.surfaceContainerHigh) else Modifier)
-            .then(if (selected) Modifier.border(2.dp, c.primary, RoundedCornerShape(18.dp)) else Modifier)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(12.dp)
-            .alpha(if (enabled) 1f else 0.38f),
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(if (on) c.primary else Color.Transparent)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            icon,
+            contentDescription = label,
+            tint = if (on) c.onPrimary else Color.White.copy(alpha = if (enabled) 1f else 0.35f),
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+/** Botón de la fila de acciones: alto fijo, mismo ancho que sus vecinos. */
+@Composable
+private fun ActionButton(
+    modifier: Modifier,
+    container: Color,
+    content: Color,
+    border: Color? = null,
+    onClick: () -> Unit,
+    body: @Composable RowScope.() -> Unit,
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Row(
+        modifier
+            .height(44.dp)
+            .clip(shape)
+            .background(container)
+            .then(if (border != null) Modifier.border(1.5.dp, border, shape) else Modifier)
+            .clickable(onClick = onClick),
+        horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            Modifier
-                .size(40.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(if (selected) c.primary else c.surfaceContainerHigh),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(icon, contentDescription = null, tint = if (selected) c.onPrimary else c.onSurface)
-        }
-        Spacer(Modifier.width(14.dp))
-        Text(label, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-        if (selected) Icon(Icons.Rounded.Check, contentDescription = null, tint = c.primary)
+        CompositionLocalProvider(LocalContentColor provides content) { body() }
     }
+}
+
+@Composable
+private fun LoopButton(loop: LoopMode, modifier: Modifier, onClick: () -> Unit) {
+    val c = MaterialTheme.colorScheme
+    val active = loop != LoopMode.NORMAL
+    val (icon, label) = when (loop) {
+        LoopMode.NORMAL -> Icons.AutoMirrored.Rounded.ArrowForward to "Normal"
+        LoopMode.BOOMERANG -> Icons.Rounded.SwapHoriz to "Bumerán"
+        LoopMode.CROSSFADE -> Icons.Rounded.Gradient to "Fundido"
+    }
+    ActionButton(
+        modifier,
+        container = if (active) c.primary else c.surfaceContainerHigh,
+        content = if (active) c.onPrimary else c.onSurfaceVariant,
+        onClick = onClick,
+    ) {
+        Icon(icon, contentDescription = label, modifier = Modifier.size(20.dp))
+    }
+}
+
+/** Sonido: al tocarlo se abre un cuadro justo encima con las tres opciones. */
+@Composable
+private fun SoundButton(
+    mode: SoundMode,
+    hasVideoSound: Boolean,
+    expanded: Boolean,
+    onExpand: (Boolean) -> Unit,
+    onPick: (SoundMode) -> Unit,
+    modifier: Modifier,
+) {
+    val c = MaterialTheme.colorScheme
+    val on = mode != SoundMode.NONE
+    Box(modifier) {
+        ActionButton(
+            Modifier.fillMaxWidth(),
+            container = if (on) c.tertiary else c.surfaceContainerHigh,
+            content = if (on) c.onTertiary else c.onSurfaceVariant,
+            border = if (expanded && !on) c.primary else null,
+            onClick = { onExpand(!expanded) },
+        ) {
+            Icon(
+                when (mode) {
+                    SoundMode.NONE -> Icons.AutoMirrored.Rounded.VolumeOff
+                    SoundMode.VIDEO -> Icons.Rounded.MusicNote
+                    SoundMode.FILE -> Icons.Rounded.LibraryMusic
+                },
+                contentDescription = "Sonido",
+                modifier = Modifier.size(20.dp),
+            )
+            when (mode) {
+                SoundMode.NONE -> Unit
+                SoundMode.VIDEO -> ActionText("Video")
+                SoundMode.FILE -> ActionText("Audio")
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { onExpand(false) },
+            shape = RoundedCornerShape(18.dp),
+            containerColor = c.surfaceContainerHigh,
+            offset = DpOffset(0.dp, 6.dp),
+        ) {
+            SoundItem(Icons.AutoMirrored.Rounded.VolumeOff, "Sin sonido", mode == SoundMode.NONE) { onPick(SoundMode.NONE) }
+            SoundItem(Icons.Rounded.Movie, "Del video", mode == SoundMode.VIDEO, enabled = hasVideoSound) {
+                onPick(SoundMode.VIDEO)
+            }
+            SoundItem(Icons.Rounded.LibraryMusic, "Elegir audio", mode == SoundMode.FILE) { onPick(SoundMode.FILE) }
+        }
+    }
+}
+
+@Composable
+private fun SoundItem(icon: ImageVector, label: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+    val c = MaterialTheme.colorScheme
+    DropdownMenuItem(
+        text = { Text(label, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal) },
+        onClick = onClick,
+        enabled = enabled,
+        leadingIcon = { Icon(icon, contentDescription = null, tint = if (selected) c.primary else c.onSurfaceVariant) },
+        trailingIcon = if (selected) {
+            { Icon(Icons.Rounded.Check, contentDescription = null, tint = c.primary) }
+        } else {
+            null
+        },
+        modifier = Modifier
+            .padding(horizontal = 6.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) c.primary.copy(alpha = 0.14f) else Color.Transparent),
+    )
+}
+
+/** Modo de movimiento: «Auto» con chispa, o el modo que elegiste en azul. Abre la fila de modos. */
+@Composable
+private fun MotionButton(ed: EditorState, open: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val c = MaterialTheme.colorScheme
+    val manual = ed.chosenMotion
+    val accent = if (manual != null) c.primary else c.tertiary
+    ActionButton(
+        modifier,
+        container = accent.copy(alpha = if (open) 0.24f else 0.14f),
+        content = accent,
+        border = accent.copy(alpha = if (open) 1f else 0.45f),
+        onClick = onClick,
+    ) {
+        if (manual == null) {
+            Icon(Icons.Rounded.AutoAwesome, contentDescription = "Automático", modifier = Modifier.size(18.dp))
+            ActionText("Auto")
+        } else {
+            Icon(motionIcon(manual), contentDescription = motionName(manual), modifier = Modifier.size(18.dp))
+            ActionText(fmt(ed.maxMsFor(manual) / 1000f))
+        }
+    }
+}
+
+@Composable
+private fun ActionText(text: String) {
+    Spacer(Modifier.width(6.dp))
+    Text(text, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+}
+
+/** Inicio y fin del tramo, cada uno justo debajo de su manija; no se salen ni se pisan. */
+@Composable
+private fun HandleLabels(start: Float, end: Float?, startText: String, endText: String?) {
+    val color = MaterialTheme.colorScheme.onSurfaceVariant
+    val style = MaterialTheme.typography.labelMedium
+    Layout(
+        content = {
+            Text(startText, style = style, color = color)
+            if (endText != null) Text(endText, style = style, color = color)
+        },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+    ) { measurables, constraints ->
+        val placeables = measurables.map { it.measure(constraints.copy(minWidth = 0)) }
+        val width = constraints.maxWidth
+        // El riel del deslizador empieza y termina a medio botón del borde.
+        val inset = 10.dp.roundToPx()
+        val track = (width - inset * 2).coerceAtLeast(1)
+        fun centerAt(f: Float) = inset + (track * f).roundToInt()
+        val a = placeables[0]
+        var ax = (centerAt(start) - a.width / 2).coerceIn(0, (width - a.width).coerceAtLeast(0))
+        val b = placeables.getOrNull(1)
+        var bx = 0
+        if (b != null && end != null) {
+            bx = (centerAt(end) - b.width / 2).coerceIn(0, (width - b.width).coerceAtLeast(0))
+            val gap = 6.dp.roundToPx()
+            val overlap = ax + a.width + gap - bx
+            if (overlap > 0) {
+                ax = (ax - overlap / 2).coerceAtLeast(0)
+                bx = (ax + a.width + gap).coerceAtMost((width - b.width).coerceAtLeast(0))
+            }
+        }
+        val height = placeables.maxOf { it.height }
+        layout(width, height) {
+            a.place(ax, 0)
+            b?.place(bx, 0)
+        }
+    }
+}
+
+/** Largo del sticker al centro: «7.8 s de 10 s»; en madera si el modo acorta el tramo. */
+@Composable
+private fun LengthLabel(len: Float, max: Float, capped: Boolean) {
+    val c = MaterialTheme.colorScheme
+    Text(
+        buildAnnotatedString {
+            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = if (capped) c.secondary else c.onSurface)) {
+                append(fmt(len))
+            }
+            withStyle(SpanStyle(color = c.onSurfaceVariant)) { append(" de ${fmt(max)}") }
+        },
+        style = MaterialTheme.typography.labelLarge,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+    )
 }
 
 @Composable

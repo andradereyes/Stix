@@ -80,6 +80,12 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
@@ -120,12 +126,21 @@ fun HomeScreen(
     var renaming by remember { mutableStateOf<Pack?>(null) }
     val bars = WindowInsets.systemBars.asPaddingValues()
 
+    val focus = LocalFocusManager.current
     Box(Modifier.fillMaxSize()) {
         PaperBackground()
 
         LazyVerticalStaggeredGrid(
             columns = StaggeredGridCells.Adaptive(PACK_MIN_WIDTH),
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                // Tocar fuera de la barra o deslizar la lista baja el teclado.
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        focus.clearFocus()
+                    }
+                },
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
@@ -214,8 +229,15 @@ private fun InputDock(
     var text by rememberSaveable { mutableStateOf("") }
     val clipboard = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    fun hideKeyboard() {
+        keyboard?.hide()
+        focus.clearFocus()
+    }
     fun submit() {
         if (text.isNotBlank()) {
+            hideKeyboard()
             onLink(text)
             text = ""
         }
@@ -257,6 +279,7 @@ private fun InputDock(
                     // Un toque: pega y abre de inmediato.
                     IconButton(onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        hideKeyboard()
                         val clip = clipboard.getText()?.text
                         if (clip.isNullOrBlank()) onEmptyClipboard() else onLink(clip)
                     }) {
@@ -275,7 +298,13 @@ private fun InputDock(
                 }
             }
             Spacer(Modifier.width(8.dp))
-            FilledTonalIconButton(onClick = onPick, modifier = Modifier.size(52.dp)) {
+            FilledTonalIconButton(
+                onClick = {
+                    hideKeyboard()
+                    onPick()
+                },
+                modifier = Modifier.size(52.dp),
+            ) {
                 Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = "Elegir de la galería")
             }
         }

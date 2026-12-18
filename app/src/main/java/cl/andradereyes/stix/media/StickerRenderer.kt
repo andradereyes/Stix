@@ -142,7 +142,7 @@ object StickerRenderer {
         val packer = FramePacker(diff = loop != LoopMode.BOOMERANG, quality = ESTIMATE_QUALITY, frameMs = step.toInt())
         val canvas = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
         val job = currentCoroutineContext()[Job]
-        source.framesAt(times, SOURCE_SIDE) { _, bmp ->
+        source.framesAt(times, SOURCE_SIDE, { job?.isActive == false }) { _, bmp ->
             render(bmp, fill, canvas)
             packer.add(canvas)
             job?.isActive != false
@@ -154,6 +154,7 @@ object StickerRenderer {
 
     private const val ESTIMATE_QUALITY = 60
     private const val MIN_QUALITY = 35
+    private const val FLOOR_QUALITY = 10
 
     /**
      * Arma los cuadros de una animación. Con [diff], cada cuadro guarda solo el rectángulo que
@@ -258,7 +259,7 @@ object StickerRenderer {
             val packer = FramePacker(diff = loop != LoopMode.BOOMERANG, quality = q, frameMs = frameMs)
             var projected = 0.0
             val times = List(n) { i -> startMs + i.toLong() * frameMs }
-            source.framesAt(times, SOURCE_SIDE) { i, bmp ->
+            source.framesAt(times, SOURCE_SIDE, { job?.isActive == false }) { i, bmp ->
                 if (job?.isActive == false) return@framesAt false
                 render(bmp, t, canvas)
                 if (loop == LoopMode.CROSSFADE) {
@@ -292,7 +293,8 @@ object StickerRenderer {
             // El peso de WebP baja más o menos parejo con el logaritmo de la calidad pedida.
             val next = q - (24 * ln(projected / (MAX_ANIM_BYTES * 0.95))).roundToInt() - 2
             if (next >= MIN_QUALITY || f == FPS_STEPS.last()) {
-                q = next.coerceIn(10, q - 1)
+                if (q <= FLOOR_QUALITY) break
+                q = next.coerceIn(FLOOR_QUALITY, q - 1)
             } else {
                 f = FPS_STEPS.firstOrNull { it < f } ?: FPS_STEPS.last()
                 q = max(next + 15, MIN_QUALITY + 10).coerceAtMost(75)

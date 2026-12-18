@@ -22,8 +22,9 @@ internal object VideoFrames {
     private const val DEADLINE_MS = 60_000L
 
     /**
-     * Entrega en [onFrame] el fotograma que se ve en cada momento de [timesMs] (en orden creciente),
-     * con su lado mayor de a lo más [maxSide]. Si [onFrame] devuelve false, se detiene.
+     * Entrega en [onFrame] el fotograma que se ve en cada momento de [timesMs] (en orden creciente):
+     * el último que empezó antes de ese momento, aunque el video tenga cuadros de duración variable.
+     * Lado mayor de a lo más [maxSide]. Si [onFrame] devuelve false o [cancelled] da true, se detiene.
      * Devuelve cuántos momentos alcanzó a entregar.
      */
     fun read(
@@ -31,6 +32,7 @@ internal object VideoFrames {
         timesMs: List<Long>,
         maxSide: Int,
         rotation: Int,
+        cancelled: () -> Boolean,
         onFrame: (Int, Bitmap) -> Boolean,
     ): Int {
         if (timesMs.isEmpty()) return 0
@@ -51,6 +53,7 @@ internal object VideoFrames {
                     ?: runCatching { format.getFloat(MediaFormat.KEY_FRAME_RATE).roundToInt() }.getOrDefault(30)
             } else 30
             val halfFrameUs = 500_000L / max(1, fps)
+            val aspect = pixelAspect(format)
 
             val dec = MediaCodec.createDecoderByType(mime)
             codec = dec
@@ -60,9 +63,11 @@ internal object VideoFrames {
 
             val info = MediaCodec.BufferInfo()
             var inputDone = false
-            var last: Bitmap? = null
+            // Último fotograma ya convertido: es el que se ve hasta que empiece el siguiente.
+            var prev: Bitmap? = null
             val deadline = System.currentTimeMillis() + DEADLINE_MS
             while (next < timesMs.size) {
+                if (cancelled()) return next
                 if (System.currentTimeMillis() > deadline) error("tiempo agotado")
                 if (!inputDone) {
                     val i = dec.dequeueInputBuffer(0)
@@ -81,24 +86,36 @@ internal object VideoFrames {
                 if (o < 0) continue
                 val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                 val pts = info.presentationTimeUs
-                val wanted = next < timesMs.size && timesMs[next] * 1000 < pts + halfFrameUs
-                if (info.size > 0 && wanted) {
-                    val image = dec.getOutputImage(o) ?: error("sin imagen")
-                    val bmp = image.use { toBitmap(it, maxSide, rotation) }
-                    last = bmp
-                    while (next < timesMs.size && timesMs[next] * 1000 < pts + halfFrameUs) {
-                        if (!onFrame(next, bmp)) {
-                            dec.releaseOutputBuffer(o, false)
-                            return next
+                if (info.size > 0) {
+                    // Los momentos que quedan antes de este cuadro muestran el anterior.
+                    val before = prev
+                    if (before != null) {
+                        while (next < timesMs.size && timesMs[next] * 1000 < pts - halfFrameUs) {
+                            if (!onFrame(next, before)) {
+                                dec.releaseOutputBuffer(o, false)
+                                return next
+                            }
+                            next++
                         }
-                        next++
+                    }
+                    if (next < timesMs.size) {
+                        val image = dec.getOutputImage(o) ?: error("sin imagen")
+                        val bmp = image.use { toBitmap(it, maxSide, rotation, aspect) }
+                        prev = bmp
+                        while (next < timesMs.size && timesMs[next] * 1000 < pts + halfFrameUs) {
+                            if (!onFrame(next, bmp)) {
+                                dec.releaseOutputBuffer(o, false)
+                                return next
+                            }
+                            next++
+                        }
                     }
                 }
                 dec.releaseOutputBuffer(o, false)
                 if (eos) break
             }
             // Lo que pida más allá del final del video ve el último fotograma.
-            val tail = last
+            val tail = prev
             if (tail != null) {
                 while (next < timesMs.size) {
                     if (!onFrame(next, tail)) return next
@@ -113,26 +130,41 @@ internal object VideoFrames {
         }
     }
 
-    /** YUV 4:2:0 a ARGB, achicando de paso. Solo calcula los píxeles de salida. */
-    private fun toBitmap(image: Image, maxSide: Int, rotation: Int): Bitmap {
+    /** Ancho de un píxel respecto de su alto (videos anamórficos de algunas cámaras). */
+    private fun pixelAspect(format: MediaFormat): Float {
+        val sw = runCatching { format.getInteger("sar-width") }.getOrDefault(1)
+        val sh = runCatching { format.getInteger("sar-height") }.getOrDefault(1)
+        if (sw <= 0 || sh <= 0) return 1f
+        return (sw.toFloat() / sh).coerceIn(0.25f, 4f)
+    }
+
+    /**
+     * YUV 4:2:0 a ARGB, achicando de paso. Solo lee los píxeles de salida, directo del búfer,
+     * así que cuesta lo mismo con un video 4K que con uno chico.
+     */
+    private fun toBitmap(image: Image, maxSide: Int, rotation: Int, aspect: Float): Bitmap {
         require(image.format == ImageFormat.YUV_420_888) { "formato ${image.format}" }
         val crop = image.cropRect
         val w = crop.width()
         val h = crop.height()
-        val f = min(1f, maxSide.toFloat() / max(w, h))
-        val ow = max(1, (w * f).roundToInt())
+        val shownW = max(1f, w * aspect)
+        val f = min(1f, maxSide / max(shownW, h.toFloat()))
+        val ow = max(1, (shownW * f).roundToInt())
         val oh = max(1, (h * f).roundToInt())
 
         val (yp, up, vp) = image.planes
-        val y = ByteArray(yp.buffer.remaining()).also { yp.buffer.get(it) }
-        val u = ByteArray(up.buffer.remaining()).also { up.buffer.get(it) }
-        val v = ByteArray(vp.buffer.remaining()).also { vp.buffer.get(it) }
+        val y = yp.buffer
+        val u = up.buffer
+        val v = vp.buffer
         val yRow = yp.rowStride
         val yPix = yp.pixelStride
         val uRow = up.rowStride
         val uPix = up.pixelStride
         val vRow = vp.rowStride
         val vPix = vp.pixelStride
+        val yMax = y.limit() - 1
+        val uMax = u.limit() - 1
+        val vMax = v.limit() - 1
 
         val out = IntArray(ow * oh)
         for (oy in 0 until oh) {
@@ -141,9 +173,9 @@ internal object VideoFrames {
             for (ox in 0 until ow) {
                 val sx = crop.left + ox * w / ow
                 val cx = sx / 2
-                val yy = ((y[sy * yRow + sx * yPix].toInt() and 0xFF) - 16).coerceAtLeast(0) * 1192
-                val uu = (u[cy * uRow + cx * uPix].toInt() and 0xFF) - 128
-                val vv = (v[cy * vRow + cx * vPix].toInt() and 0xFF) - 128
+                val yy = ((y.get(min(yMax, sy * yRow + sx * yPix)).toInt() and 0xFF) - 16).coerceAtLeast(0) * 1192
+                val uu = (u.get(min(uMax, cy * uRow + cx * uPix)).toInt() and 0xFF) - 128
+                val vv = (v.get(min(vMax, cy * vRow + cx * vPix)).toInt() and 0xFF) - 128
                 val r = ((yy + 1634 * vv) shr 10).coerceIn(0, 255)
                 val g = ((yy - 833 * vv - 400 * uu) shr 10).coerceIn(0, 255)
                 val b = ((yy + 2066 * uu) shr 10).coerceIn(0, 255)
