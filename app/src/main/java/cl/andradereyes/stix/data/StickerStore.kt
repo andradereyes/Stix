@@ -23,9 +23,13 @@ data class Pack(
      * el pack se entrega sin sonidos; al actualizar WhatsApp se vuelve a intentar con ellos.
      */
     val soundsRejectedBy: String? = null,
+    /** Sticker → nombre interno en la app (no se manda a WhatsApp). */
+    val titles: Map<String, String> = emptyMap(),
 ) {
     val needsUpdate get() = version > sentVersion
     val hasSounds get() = sounds.isNotEmpty()
+    fun titleOf(name: String): String =
+        titles[name] ?: stickers.indexOf(name).let { if (it >= 0) "Sticker ${it + 1}" else "Sticker" }
 }
 
 /**
@@ -52,6 +56,7 @@ class StickerStore(context: Context) {
                 val o = arr.getJSONObject(i)
                 val st = o.getJSONArray("stickers")
                 val snd = o.optJSONObject("sounds")
+                val ttl = o.optJSONObject("titles")
                 Pack(
                     id = o.getString("id"),
                     name = o.getString("name"),
@@ -61,6 +66,7 @@ class StickerStore(context: Context) {
                     sentVersion = o.optInt("sentVersion", 0),
                     sounds = snd?.keys()?.asSequence()?.associateWith { snd.getString(it) } ?: emptyMap(),
                     soundsRejectedBy = o.optString("soundsRejectedBy").ifEmpty { null },
+                    titles = ttl?.keys()?.asSequence()?.associateWith { ttl.getString(it) } ?: emptyMap(),
                 )
             }.getOrNull()
         }
@@ -99,6 +105,42 @@ class StickerStore(context: Context) {
         return updated
     }
 
+    fun replace(packId: String, name: String, bytes: ByteArray, sound: ByteArray? = null): Pack? =
+        synchronized(LOCK) { replaceLocked(packId, name, bytes, sound) }
+
+    private fun replaceLocked(packId: String, name: String, bytes: ByteArray, sound: ByteArray?): Pack? {
+        val packs = packs().toMutableList()
+        val i = packs.indexOfFirst { it.id == packId }
+        if (i < 0) return null
+        val pack = packs[i]
+        if (name !in pack.stickers) return null
+
+        packDir(pack.id).mkdirs()
+        stickerFile(pack.id, name).writeBytes(bytes)
+
+        val stem = name.removeSuffix(".webp")
+        val soundName = "$stem.m4a"
+        val prevSound = pack.sounds[name]
+        val newSounds = if (sound != null) {
+            if (prevSound != null && prevSound != soundName) stickerFile(pack.id, prevSound).delete()
+            stickerFile(pack.id, soundName).writeBytes(sound)
+            pack.sounds + (name to soundName)
+        } else {
+            stickerFile(pack.id, soundName).delete()
+            if (prevSound != null && prevSound != soundName) stickerFile(pack.id, prevSound).delete()
+            pack.sounds - name
+        }
+
+        val updated = pack.copy(
+            version = pack.version + 1,
+            sounds = newSounds,
+        )
+        packs[i] = updated
+        if (updated.stickers.firstOrNull() == name) makeTray(updated)
+        write(packs)
+        return updated
+    }
+
     fun delete(packId: String, name: String) = synchronized(LOCK) { deleteLocked(packId, name) }
 
     private fun deleteLocked(packId: String, name: String) {
@@ -113,11 +155,20 @@ class StickerStore(context: Context) {
             write(packs)
             packDir(pack.id).deleteRecursively()
         } else {
-            val updated = pack.copy(version = pack.version + 1, stickers = remaining, sounds = pack.sounds - name)
+            val updated = pack.copy(
+                version = pack.version + 1,
+                stickers = remaining,
+                sounds = pack.sounds - name,
+                titles = pack.titles - name,
+            )
             packs[i] = updated
             write(packs)
             stickerFile(pack.id, name).delete()
             pack.sounds[name]?.let { stickerFile(pack.id, it).delete() }
+            val stem = name.removeSuffix(".webp")
+            if (stem.isNotEmpty()) {
+                packDir(pack.id).listFiles { f -> f.name.startsWith("$stem.") }?.forEach { it.delete() }
+            }
             if (pack.stickers.firstOrNull() == name) makeTray(updated)
         }
     }
@@ -126,6 +177,16 @@ class StickerStore(context: Context) {
     fun rename(packId: String, newName: String): Boolean {
         val clean = cleanName(newName) ?: return false
         update(packId) { if (it.name == clean) it else it.copy(name = clean, version = it.version + 1) }
+        return true
+    }
+
+    /** Cambia el nombre interno del sticker (solo en la app, no se manda a WhatsApp). */
+    fun renameSticker(packId: String, name: String, title: String): Boolean {
+        val clean = cleanName(title) ?: return false
+        update(packId) {
+            if (name !in it.stickers || it.titles[name] == clean) it
+            else it.copy(titles = it.titles + (name to clean))
+        }
         return true
     }
 
@@ -170,6 +231,7 @@ class StickerStore(context: Context) {
                     .put("sentVersion", p.sentVersion)
                     .put("sounds", JSONObject(p.sounds))
                     .put("soundsRejectedBy", p.soundsRejectedBy ?: "")
+                    .put("titles", JSONObject(p.titles))
             )
         }
         val tmp = File(root, "index.json.tmp")

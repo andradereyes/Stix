@@ -23,6 +23,7 @@ import android.graphics.drawable.Drawable
 import android.widget.ImageView
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -58,7 +59,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -86,10 +90,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import cl.andradereyes.stix.Busy
+import cl.andradereyes.stix.BusyStage
 import cl.andradereyes.stix.Notice
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -262,24 +268,58 @@ fun BusyOverlay(busy: Busy, onCancel: () -> Unit) {
             shadowElevation = 16.dp,
         ) {
             Column(
-                modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 28.dp, bottom = 8.dp).width(200.dp),
+                modifier = Modifier
+                    .padding(start = 24.dp, end = 24.dp, top = 28.dp, bottom = 8.dp)
+                    .width(220.dp)
+                    .animateContentSize(tween(200)),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 MorphBlob(busy.frames, Modifier.size(92.dp))
                 AnimatedContent(
-                    targetState = busy.label,
+                    targetState = busy.label to busy.stage,
                     transitionSpec = {
                         (fadeIn(tween(350)) + slideInVertically(tween(350)) { it / 3 }) togetherWith
                             (fadeOut(tween(250)) + slideOutVertically(tween(250)) { -it / 3 })
                     },
                     label = "label",
-                ) { label ->
-                    Text(
-                        label,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        textAlign = TextAlign.Center,
+                ) { (label, stage) ->
+                    val icon = when (stage) {
+                        BusyStage.SEARCH -> Icons.Rounded.TravelExplore
+                        BusyStage.DOWNLOAD -> Icons.Rounded.Download
+                        BusyStage.OPEN -> Icons.Rounded.Movie
+                        null -> null
+                    }
+                    Row(
                         modifier = Modifier.fillMaxWidth().padding(top = 20.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (icon != null) {
+                            Icon(
+                                icon,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+                if (busy.detail != null || busy.stage == BusyStage.DOWNLOAD) {
+                    Text(
+                        busy.detail.orEmpty(),
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                     )
                 }
                 WavyProgress(busy.progress, Modifier.fillMaxWidth().padding(top = 14.dp).height(12.dp))
@@ -405,13 +445,15 @@ fun WavyProgress(progress: Float?, modifier: Modifier = Modifier) {
         val (from, to) = if (progress != null) 0f to size.width * shown
         else (size.width * sweep).coerceAtLeast(0f) to (size.width * (sweep + 0.35f)).coerceAtMost(size.width)
         // Lo que no ondea: la vía recta, con un respiro a cada lado de la ola.
-        if (from - gap > 0f) {
-            drawLine(c.surfaceVariant, Offset(0f, mid), Offset(from - gap, mid), stroke, StrokeCap.Round)
-        }
-        if (to + gap < size.width) {
-            drawLine(c.surfaceVariant, Offset(to + gap, mid), Offset(size.width, mid), stroke, StrokeCap.Round)
-        }
-        if (to - from > 1f) {
+        if (to - from <= 1f) {
+            drawLine(c.surfaceVariant, Offset(0f, mid), Offset(size.width, mid), stroke, StrokeCap.Round)
+        } else {
+            if (from - gap > 0f) {
+                drawLine(c.surfaceVariant, Offset(0f, mid), Offset(from - gap, mid), stroke, StrokeCap.Round)
+            }
+            if (to + gap < size.width) {
+                drawLine(c.surfaceVariant, Offset(to + gap, mid), Offset(size.width, mid), stroke, StrokeCap.Round)
+            }
             path.reset()
             var x = from
             while (x <= to) {

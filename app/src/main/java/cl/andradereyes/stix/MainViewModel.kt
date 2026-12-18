@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import cl.andradereyes.stix.data.EditRecord
 import cl.andradereyes.stix.data.Pack
 import cl.andradereyes.stix.data.StickerStore
 import cl.andradereyes.stix.data.WhatsApp
@@ -17,6 +18,8 @@ import cl.andradereyes.stix.media.Motion
 import cl.andradereyes.stix.media.Sources
 import cl.andradereyes.stix.media.StickerRenderer
 import cl.andradereyes.stix.media.Transform
+import cl.andradereyes.stix.media.VideoSource
+import cl.andradereyes.stix.media.VideoTrim
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,9 +41,16 @@ import java.net.UnknownHostException
 import kotlin.math.max
 import kotlin.math.min
 
-/** Qué está haciendo la app ahora. progress = null significa "sin porcentaje". */
+enum class BusyStage { SEARCH, DOWNLOAD, OPEN }
+
 /** Trabajo en curso: etapa, avance (si se sabe) y cuadros del video para mostrar mientras tanto. */
-data class Busy(val label: String, val progress: Float? = null, val frames: List<Bitmap> = emptyList())
+data class Busy(
+    val label: String,
+    val progress: Float? = null,
+    val frames: List<Bitmap> = emptyList(),
+    val detail: String? = null,
+    val stage: BusyStage? = null,
+)
 
 /** Aviso corto que sale abajo. */
 data class Notice(val text: String, val ok: Boolean = false)
@@ -65,6 +75,9 @@ data class EditorState(
     val startMs: Long = 0,
     val endMs: Long,
     val filmstrip: List<Bitmap> = emptyList(),
+    /** Miniaturas del tramo visible cuando la tira tiene zoom, y ese tramo (ms). */
+    val zoomStrip: List<Bitmap> = emptyList(),
+    val zoomWindow: Pair<Long, Long>? = null,
     val loop: LoopMode = LoopMode.NORMAL,
     val playFrames: List<Bitmap>? = null,
     /** Momento del video (ms) que corresponde a cada fotograma de la vista previa. */
@@ -86,6 +99,10 @@ data class EditorState(
     /** Pista de sonido del propio video, si tiene. */
     val videoAudio: File? = null,
     val sound: Sound = Sound(),
+    /** Menos nitidez a cambio de más segundos en cada modo. */
+    val soft: Boolean = false,
+    /** Sticker que se está volviendo a editar (pack, nombre); null si es uno nuevo. */
+    val replacing: Pair<String, String>? = null,
 ) {
     val canAnimate get() = source.durationMs > 0
     val animatedMode get() = animated && canAnimate
@@ -93,7 +110,7 @@ data class EditorState(
     /** Tramo máximo (ms) de cada modo según lo que cabe. */
     fun maxMsFor(m: Motion): Long {
         val p = plan ?: return StickerRenderer.maxClipMs(loop)
-        return if (m.fps == null) p.maxMsAt(FPS_FLOOR) else p.maxMsAt(m.fps)
+        return p.maxMsAt(m.fps ?: FPS_FLOOR, soft)
     }
 
     /** El modo que elige la app: el más fluido en que cabe todo el tramo. */
@@ -115,10 +132,10 @@ data class EditorState(
 
     /** Cuadros por segundo del sticker. */
     val fps: Int
-        get() = motion.fps ?: (plan?.fpsFor(clipEndMs - startMs) ?: DEFAULT_FPS)
+        get() = motion.fps ?: (plan?.fpsFor(clipEndMs - startMs, soft) ?: DEFAULT_FPS)
 
     /** Lo que tiene que coincidir para reutilizar el sticker real ya creado. */
-    val realKey get() = RealKey(startMs, clipEndMs, loop, fps, transform)
+    val realKey get() = RealKey(startMs, clipEndMs, loop, fps, transform, soft)
     val realReady get() = real != null && real.key == realKey
 
     /** Largo del sticker animado ya con el efecto de bucle. */
@@ -145,7 +162,7 @@ data class EditorState(
         }
 }
 
-data class RealKey(val startMs: Long, val endMs: Long, val loop: LoopMode, val fps: Int, val transform: Transform)
+data class RealKey(val startMs: Long, val endMs: Long, val loop: LoopMode, val fps: Int, val transform: Transform, val soft: Boolean)
 
 /** Sticker animado ya creado en segundo plano: si nada cambió, «Listo» lo guarda al tiro. */
 class RealSticker(val key: RealKey, val bytes: ByteArray)
@@ -180,8 +197,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     private var filmstripJob: Job? = null
 
     /** Cambia la etapa; los cuadros que ya se estaban mostrando siguen. */
-    private fun busy(label: String, progress: Float? = null, frames: List<Bitmap>? = null) =
-        _state.update { it.copy(busy = Busy(label, progress, frames ?: it.busy?.frames.orEmpty())) }
+    private fun busy(
+        label: String,
+        progress: Float? = null,
+        frames: List<Bitmap>? = null,
+        detail: String? = null,
+        stage: BusyStage? = null,
+    ) = _state.update {
+        it.copy(busy = Busy(label, progress, frames ?: it.busy?.frames.orEmpty(), detail, stage))
+    }
 
     // ---------- Entrada ----------
 
@@ -192,13 +216,30 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             return
         }
         load {
-            Downloader.fetch(url, app.cacheDir, onStage = { label, p -> busy(label, p) }) { Sources.open(it) }
+            Downloader.fetch(
+                url,
+                app.cacheDir,
+                onStage = { stage, label, detail, p ->
+                    val s = when (stage) {
+                        Downloader.Stage.SEARCH -> BusyStage.SEARCH
+                        Downloader.Stage.DOWNLOAD -> BusyStage.DOWNLOAD
+                        Downloader.Stage.OPEN -> BusyStage.OPEN
+                    }
+                    busy(label, p, detail = detail, stage = s)
+                },
+                onThumb = { thumb ->
+                    _state.update { st ->
+                        val cur = st.busy
+                        if (cur != null && cur.frames.isEmpty()) st.copy(busy = cur.copy(frames = listOf(thumb))) else st
+                    }
+                },
+            ) { Sources.open(it) }
         }
     }
 
     fun openUri(uri: Uri) = load {
         withContext(Dispatchers.IO) {
-            busy("Abriendo archivo")
+            busy("Abriendo", stage = BusyStage.OPEN)
             Sources.open(copyToCache(uri, "in_"))
         }
     }
@@ -210,7 +251,55 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         return file
     }
 
-    private fun load(block: suspend () -> FrameSource) {
+    /** Un sticker guardado que se vuelve a abrir: dónde está y cómo quedó. */
+    private class Restore(val packId: String, val name: String, val record: EditRecord) {
+        var soundFile: File? = null
+    }
+
+    fun canReedit(pack: Pack, name: String) = EditRecord.exists(store.packDir(pack.id), name)
+
+    /** Abre en el editor un sticker ya hecho, con el mismo tramo, encuadre y sonido. */
+    fun reedit(pack: Pack, name: String) {
+        val dir = store.packDir(pack.id)
+        val record = EditRecord.read(dir, name)
+        if (record == null || !EditRecord.sourceFile(dir, name).exists()) {
+            showMessage("Este sticker no se puede volver a editar")
+            return
+        }
+        val restore = Restore(pack.id, name, record)
+        load(restore) {
+            withContext(Dispatchers.IO) {
+                busy("Abriendo", stage = BusyStage.OPEN)
+                val copy = File(app.cacheDir, "in_${System.currentTimeMillis()}")
+                EditRecord.sourceFile(dir, name).copyTo(copy, overwrite = true)
+                val snd = EditRecord.soundFile(dir, name)
+                if (record.sound == SoundMode.FILE.name && snd.exists()) {
+                    restore.soundFile = File(app.cacheDir, "aud_${System.currentTimeMillis()}").also { snd.copyTo(it, overwrite = true) }
+                }
+                Sources.open(copy)
+            }
+        }
+    }
+
+    private fun EditorState.restored(r: Restore): EditorState {
+        val rec = r.record
+        val dur = source.durationMs
+        val start = rec.startMs.coerceIn(0L, max(0L, dur - 100))
+        val end = rec.endMs.coerceIn(start + 100, max(start + 100, dur))
+        return copy(
+            animated = rec.animated && dur > 0,
+            startMs = if (dur > 0) start else 0,
+            endMs = if (dur > 0) end else endMs,
+            previewMs = rec.previewMs.coerceIn(0L, max(0L, dur)),
+            loop = rec.loop,
+            chosenMotion = rec.motion,
+            soft = rec.soft,
+            transform = rec.transform,
+            replacing = r.packId to r.name,
+        )
+    }
+
+    private fun load(restore: Restore? = null, block: suspend () -> FrameSource) {
         if (_state.value.busy != null) return
         closeEditor()
         busy("Preparando")
@@ -221,24 +310,34 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         ?.forEach { it.delete() }
                 }
                 val source = block()
-                busy("Preparando editor")
+                busy("Abriendo", 1f, stage = BusyStage.OPEN)
                 val preview = withContext(Dispatchers.Default) {
                     source.frameAt(0).copy(Bitmap.Config.ARGB_8888, false)
                 }
                 // El video aparece dentro de la forma de carga antes de pasar al editor.
-                busy("Preparando editor", frames = listOf(StickerRenderer.thumb(preview, BUSY_SIDE)))
+                // Si ya se veía la imagen del post, se queda; si no, aparece el primer cuadro.
+                if (_state.value.busy?.frames.isNullOrEmpty()) {
+                    busy("Abriendo", 1f, frames = listOf(StickerRenderer.thumb(preview, BUSY_SIDE)), stage = BusyStage.OPEN)
+                }
                 delay(BUSY_REVEAL_MS)
                 val videoAudio = withContext(Dispatchers.IO) { source.audioFile }
-                _state.update {
-                    it.copy(
-                        editor = EditorState(
-                            source = source,
-                            preview = preview,
-                            animated = source.durationMs > 0,
-                            endMs = min(source.durationMs, StickerRenderer.DEFAULT_CLIP_MS),
-                            videoAudio = videoAudio,
-                        )
-                    )
+                val fresh = EditorState(
+                    source = source,
+                    preview = preview,
+                    animated = source.durationMs > 0,
+                    endMs = min(source.durationMs, StickerRenderer.DEFAULT_CLIP_MS),
+                    videoAudio = videoAudio,
+                )
+                val editor = restore?.let { fresh.restored(it) } ?: fresh
+                _state.update { it.copy(editor = editor) }
+                if (restore != null) {
+                    val rec = restore.record
+                    if (editor.animatedMode) previewAt(editor.startMs)
+                    else if (editor.previewMs > 0) previewAt(editor.previewMs)
+                    when {
+                        rec.sound == SoundMode.VIDEO.name && videoAudio != null -> loadSound(source, SoundMode.VIDEO, videoAudio)
+                        rec.sound == SoundMode.FILE.name -> restore.soundFile?.let { loadSound(source, SoundMode.FILE, it, rec.soundOffsetMs) }
+                    }
                 }
                 if (source.durationMs > 0) {
                     loadFilmstrip(source)
@@ -268,6 +367,30 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
             } ?: return@launch
             updateEditor(source) { it.copy(filmstrip = thumbs) }
+        }
+    }
+
+    private var zoomJob: Job? = null
+
+    /** La tira se acercó a [fromMs, toMs]: miniaturas nuevas para ese tramo. null = sin zoom. */
+    fun zoomStrip(fromMs: Long, toMs: Long) {
+        val ed = _state.value.editor ?: return
+        zoomJob?.cancel()
+        if (toMs - fromMs >= ed.source.durationMs * 0.97) {
+            updateEditor(ed.source) { it.copy(zoomStrip = emptyList(), zoomWindow = null) }
+            return
+        }
+        zoomJob = viewModelScope.launch {
+            delay(ZOOM_DELAY_MS)
+            val n = 8
+            val thumbs = withContext(Dispatchers.Default) {
+                sourceLock.withLock {
+                    runCatching {
+                        List(n) { i -> StickerRenderer.thumb(ed.source.frameAt(fromMs + (toMs - fromMs) * (2 * i + 1) / (2 * n)), 160) }
+                    }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+                }
+            } ?: return@launch
+            updateEditor(ed.source) { it.copy(zoomStrip = thumbs, zoomWindow = fromMs to toMs) }
         }
     }
 
@@ -304,6 +427,18 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val chosen = if (ed.chosenMotion == m) null else m
         updateEditor(ed.source) { it.copy(chosenMotion = chosen).resetPlayback().clampSound() }
         preparePlayback()
+    }
+
+    fun setSoft(soft: Boolean) {
+        val ed = _state.value.editor ?: return
+        if (ed.soft == soft) return
+        realJob?.cancel()
+        updateEditor(ed.source) {
+            val next = it.copy(soft = soft)
+            if (next.clipEndMs == it.clipEndMs && next.fps == it.fps) next.copy(real = null) else next.resetPlayback()
+        }
+        preparePlayback()
+        scheduleReal()
     }
 
     /** El lienzo cambió de posición o zoom: el sticker real hay que rehacerlo. */
@@ -365,7 +500,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             val bytes = withContext(Dispatchers.Default) {
                 sourceLock.withLock {
                     runCatching {
-                        StickerRenderer.encodeAnimated(e.source, key.transform, key.startMs, key.endMs, key.loop, key.fps) { _, _ -> }
+                        StickerRenderer.encodeAnimated(e.source, key.transform, key.startMs, key.endMs, key.loop, key.fps, key.soft) { _, _ -> }
                     }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                 }
             } ?: return@launch
@@ -415,13 +550,13 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun loadSound(source: FrameSource, mode: SoundMode, file: File) {
+    private fun loadSound(source: FrameSource, mode: SoundMode, file: File, offsetMs: Long = 0) {
         viewModelScope.launch {
             val loaded = withContext(Dispatchers.Default) {
                 runCatching {
                     val dur = if (mode == SoundMode.VIDEO) source.durationMs else AudioClip.durationMs(file)
                     if (dur <= 0) throw UserError("Ese archivo no tiene sonido")
-                    Sound(mode, file, dur, AudioClip.envelope(file, WAVE_BINS, dur))
+                    Sound(mode, file, dur, AudioClip.envelope(file, WAVE_BINS, dur), offsetMs)
                 }
             }
             loaded.onSuccess { s -> updateEditor(source) { it.copy(sound = s).clampSound() } }
@@ -540,6 +675,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         playJob?.cancel()
         realJob?.cancel()
         filmstripJob?.cancel()
+        zoomJob?.cancel()
         _state.update { it.copy(editor = null) }
         viewModelScope.launch(Dispatchers.Default) { sourceLock.withLock { ed.source.close() } }
     }
@@ -559,7 +695,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                             real.bytes
                         } else if (animated) {
                             StickerRenderer.encodeAnimated(
-                                ed.source, t, ed.startMs, ed.clipEndMs, ed.loop, ed.fps,
+                                ed.source, t, ed.startMs, ed.clipEndMs, ed.loop, ed.fps, ed.soft,
                             ) { attempt, p ->
                                 busy(
                                     if (attempt == 0) "Creando sticker" else "Ajustando el peso para WhatsApp (${attempt + 1})",
@@ -582,10 +718,23 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     }.also { if (it == null) soundLost = true }
                 }
                 busy("Guardando")
-                val pack = withContext(Dispatchers.IO) { store.add(bytes, animated, sound) }
+                val target = ed.replacing?.takeIf { (id, _) -> store.packs().any { it.id == id && it.animated == animated } }
+                val (pack, name) = withContext(Dispatchers.IO) {
+                    if (target != null) {
+                        (store.replace(target.first, target.second, bytes, sound) ?: throw UserError("Ese sticker ya no está")) to target.second
+                    } else {
+                        store.add(bytes, animated, sound).let { it to it.stickers.last() }
+                    }
+                }
+                withContext(Dispatchers.IO) { keepForReedit(ed.copy(transform = t), store.packDir(pack.id), name) }
                 closeEditor()
-                _state.update { it.copy(packs = store.packs(), saved = Saved(pack, pack.stickers.last())) }
-                if (soundLost) showMessage("Guardado sin sonido")
+                if (target != null) {
+                    _state.update { it.copy(packs = store.packs()) }
+                    showMessage(if (soundLost) "Guardado sin sonido" else "Sticker actualizado", ok = !soundLost)
+                } else {
+                    _state.update { it.copy(packs = store.packs(), saved = Saved(pack, name)) }
+                    if (soundLost) showMessage("Guardado sin sonido")
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -593,6 +742,57 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             } finally {
                 _state.update { it.copy(busy = null) }
             }
+        }
+    }
+
+    /**
+     * Guarda junto al sticker lo necesario para volver a editarlo: del video, solo el tramo usado
+     * con un margen; de lo demás, el archivo entero si no es muy grande. Si no se puede, no pasa nada.
+     */
+    private fun keepForReedit(ed: EditorState, dir: File, name: String) {
+        val src = ed.source.file ?: return
+        val dest = EditRecord.sourceFile(dir, name)
+        val tmp = File(dir, "${EditRecord.stem(name)}.src.tmp")
+        runCatching {
+            var shift = 0L
+            val trimmed = if (ed.source is VideoSource) {
+                val at = if (ed.animatedMode) ed.startMs else ed.previewMs
+                val until = if (ed.animatedMode) ed.clipEndMs else ed.previewMs
+                VideoTrim.trim(src, tmp, at - KEEP_MARGIN_MS, until + KEEP_MARGIN_MS)?.also { shift = it }
+            } else {
+                null
+            }
+            if (trimmed == null) {
+                if (src.length() > KEEP_MAX_BYTES) {
+                    tmp.delete()
+                    return
+                }
+                src.copyTo(tmp, overwrite = true)
+            }
+            dest.delete()
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
+            val snd = EditRecord.soundFile(dir, name)
+            val soundFile = ed.sound.file
+            if (ed.sound.mode == SoundMode.FILE && soundFile != null) soundFile.copyTo(snd, overwrite = true) else snd.delete()
+            val record = EditRecord(
+                animated = ed.animatedMode,
+                startMs = (ed.startMs - shift).coerceAtLeast(0),
+                endMs = (ed.endMs - shift).coerceAtLeast(0),
+                previewMs = (ed.previewMs - shift).coerceAtLeast(0),
+                loop = ed.loop,
+                motion = ed.chosenMotion,
+                soft = ed.soft,
+                transform = ed.transform,
+                sound = ed.sound.mode.name,
+                soundOffsetMs = ed.sound.offsetMs,
+            )
+            EditRecord.jsonFile(dir, name).writeText(record.toJson())
+        }.onFailure {
+            tmp.delete()
+            EditRecord.jsonFile(dir, name).delete()
         }
     }
 
@@ -617,6 +817,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     fun rename(packId: String, name: String) {
         viewModelScope.launch(Dispatchers.IO) {
             if (store.rename(packId, name)) _state.update { it.copy(packs = store.packs()) }
+        }
+    }
+
+    fun renameSticker(pack: Pack, name: String, title: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (store.renameSticker(pack.id, name, title)) _state.update { it.copy(packs = store.packs()) }
         }
     }
 
@@ -675,5 +881,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         private const val BUSY_REVEAL_MS = 700L
         private const val PREVIEW_SIDE = 300
         private const val MAX_PREVIEW_FRAMES = 240
+        private const val KEEP_MARGIN_MS = 3_000L
+        private const val ZOOM_DELAY_MS = 250L
+        private const val KEEP_MAX_BYTES = 40L * 1024 * 1024
     }
 }

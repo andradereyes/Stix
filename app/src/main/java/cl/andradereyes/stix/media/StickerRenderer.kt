@@ -121,19 +121,19 @@ object StickerRenderer {
      * creador del sticker acepta antes de empezar a quitar cuadros.
      */
     data class ClipPlan(val keyBytes: Double, val deltaBytes: Double, val loop: LoopMode) {
-        private val frames: Double
-            get() {
-                val scale = exp((PLAN_QUALITY - ESTIMATE_QUALITY) / QUALITY_SLOPE)
-                val budget = MAX_ANIM_BYTES * 0.9 / weight(loop) - keyBytes * scale
-                return 1 + max(0.0, budget) / max(1.0, deltaBytes * scale)
-            }
+        private fun frames(soft: Boolean): Double {
+            val scale = exp((planQuality(soft) - ESTIMATE_QUALITY) / QUALITY_SLOPE)
+            val budget = MAX_ANIM_BYTES * 0.9 / weight(loop) - keyBytes * scale
+            return 1 + max(0.0, budget) / max(1.0, deltaBytes * scale)
+        }
 
         /** Tramo más largo (ms) que cabe a [fps] cuadros por segundo. */
-        fun maxMsAt(fps: Int): Long = min(maxClipMs(loop), (frames / fps * 1000).toLong()).coerceAtLeast(500L)
+        fun maxMsAt(fps: Int, soft: Boolean): Long =
+            min(maxClipMs(loop), (frames(soft) / fps * 1000).toLong()).coerceAtLeast(500L)
 
         /** Los cuadros por segundo que caben en un tramo de [ms]. */
-        fun fpsFor(ms: Long): Int {
-            val fps = frames / (ms.coerceAtLeast(200L) / 1000.0)
+        fun fpsFor(ms: Long, soft: Boolean): Int {
+            val fps = frames(soft) / (ms.coerceAtLeast(200L) / 1000.0)
             return FPS_STEPS.firstOrNull { it <= fps } ?: FPS_STEPS.last()
         }
     }
@@ -170,10 +170,13 @@ object StickerRenderer {
 
     private const val ESTIMATE_QUALITY = 60
     private const val PLAN_QUALITY = 42
+    private const val SOFT_PLAN_QUALITY = 22
+    private fun planQuality(soft: Boolean) = (if (soft) SOFT_PLAN_QUALITY else PLAN_QUALITY).toDouble()
 
     /** El peso de WebP cambia más o menos e veces cada 24 puntos de calidad. */
     private const val QUALITY_SLOPE = 24.0
     private const val MIN_QUALITY = 35
+    private const val SOFT_MIN_QUALITY = 16
     private const val FLOOR_QUALITY = 10
 
     /**
@@ -262,6 +265,7 @@ object StickerRenderer {
         endMs: Long,
         loop: LoopMode,
         fps: Int,
+        soft: Boolean,
         onProgress: (Int, Float) -> Unit,
     ): ByteArray {
         val duration = (endMs - startMs).coerceIn(200L, maxClipMs(loop))
@@ -269,7 +273,8 @@ object StickerRenderer {
         val weight = weight(loop)
         val job = currentCoroutineContext()[Job]
         var f = FPS_STEPS.firstOrNull { it <= fps } ?: FPS_STEPS.last()
-        var q = 80
+        val minQuality = if (soft) SOFT_MIN_QUALITY else MIN_QUALITY
+        var q = if (soft) 55 else 80
 
         for (attempt in 0 until 8) {
             val n = max(2, (duration * f / 1000.0).roundToInt())
@@ -312,12 +317,12 @@ object StickerRenderer {
 
             // El peso de WebP baja más o menos parejo con el logaritmo de la calidad pedida.
             val next = q - (QUALITY_SLOPE * ln(projected / (MAX_ANIM_BYTES * 0.95))).roundToInt() - 2
-            if (next >= MIN_QUALITY || f == FPS_STEPS.last()) {
+            if (next >= minQuality || f == FPS_STEPS.last()) {
                 if (q <= FLOOR_QUALITY) break
                 q = next.coerceIn(FLOOR_QUALITY, q - 1)
             } else {
                 f = FPS_STEPS.firstOrNull { it < f } ?: FPS_STEPS.last()
-                q = max(next + 15, MIN_QUALITY + 10).coerceAtMost(75)
+                q = max(next + 15, minQuality + 10).coerceAtMost(if (soft) 55 else 75)
             }
         }
         throw UserError("Quedó muy pesado. Prueba con un clip más corto.")

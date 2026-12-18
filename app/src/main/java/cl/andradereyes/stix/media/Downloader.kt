@@ -1,9 +1,15 @@
 package cl.andradereyes.stix.media
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import cl.andradereyes.stix.UserError
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -11,6 +17,7 @@ import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 /**
  * Convierte un link (tweet, post, página o archivo directo) en un archivo local.
@@ -29,6 +36,13 @@ object Downloader {
     // Los servicios de embeds devuelven las etiquetas og:video a los bots de vista previa.
     private const val UA_PREVIEW = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
     private const val MAX_BYTES = 60L * 1024 * 1024
+    private const val THUMB_MAX_BYTES = 2 * 1024 * 1024
+    private const val THUMB_SIDE = 200
+    private const val PROGRESS_INTERVAL_NS = 60_000_000L
+
+    enum class Stage { SEARCH, DOWNLOAD, OPEN }
+
+    private data class ProbeResult(val mediaUrl: String, val thumbUrl: String?)
 
     private val TWITTER_HOSTS = listOf(
         "twitter.com", "x.com", "fxtwitter.com", "fixupx.com", "vxtwitter.com", "fixvx.com",
@@ -50,38 +64,68 @@ object Downloader {
     suspend fun <T> fetch(
         url: String,
         dir: File,
-        onStage: (String, Float?) -> Unit,
+        onStage: (Stage, String, String?, Float?) -> Unit,
+        onThumb: (Bitmap) -> Unit = {},
         reader: (File) -> T,
     ): T = withContext(Dispatchers.IO) {
-        onStage("Buscando el video", null)
         val uri = Uri.parse(url)
         val host = (uri.host ?: throw UserError("Ese link no es válido"))
             .lowercase().removePrefix("www.").removePrefix("mobile.").removePrefix("m.")
-        val candidates = if (TWITTER_HOSTS.any { host == it || host.endsWith(".$it") }) {
-            twitterCandidates(uri)
-        } else {
-            listOf(genericMedia(uri, host))
-        }
-        // Se guarda el primer error: suele ser el más informativo.
-        var firstError: Exception? = null
-        for ((i, media) in candidates.distinct().withIndex()) {
+        onStage(Stage.SEARCH, "Buscando el video", host, null)
+        coroutineScope {
+            var thumbJob: Job? = null
+            fun startThumb(thumbUrl: String?) {
+                val clean = thumbUrl?.takeIf { it.startsWith("http") } ?: return
+                if (thumbJob != null) return
+                thumbJob = CoroutineScope(Dispatchers.IO).launch {
+                    val bmp = try {
+                        downloadThumb(clean)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (bmp != null) onThumb(bmp)
+                }
+            }
             try {
-                val label = if (i == 0) "Descargando" else "Probando otra calidad"
-                onStage(label, null)
-                val file = download(media, dir) { p -> onStage(label, p) }
-                onStage("Abriendo", null)
-                return@withContext reader(file)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (firstError == null) firstError = e
+                val candidates = if (TWITTER_HOSTS.any { host == it || host.endsWith(".$it") }) {
+                    twitterCandidates(uri, ::startThumb)
+                } else {
+                    listOf(genericMedia(uri, host, ::startThumb))
+                }
+                // Se guarda el primer error: suele ser el más informativo.
+                var firstError: Exception? = null
+                for ((i, media) in candidates.distinct().withIndex()) {
+                    try {
+                        val label = if (i == 0) "Descargando" else "Probando otra calidad"
+                        onStage(Stage.DOWNLOAD, label, null, null)
+                        val file = download(media, dir) { downloaded, total ->
+                            if (total > 0) {
+                                val detail = "${formatMb(downloaded)} de ${formatMb(total)} MB"
+                                val p = (downloaded.toFloat() / total).coerceIn(0f, 1f)
+                                onStage(Stage.DOWNLOAD, label, detail, p)
+                            } else {
+                                onStage(Stage.DOWNLOAD, label, "${formatMb(downloaded)} MB", null)
+                            }
+                        }
+                        onStage(Stage.OPEN, "Abriendo", null, 1f)
+                        return@coroutineScope reader(file)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (firstError == null) firstError = e
+                    }
+                }
+                throw firstError ?: UserError("No pude descargar nada de ese link")
+            } finally {
+                thumbJob?.cancel()
             }
         }
-        throw firstError ?: UserError("No pude descargar nada de ese link")
     }
 
     /** URLs a probar para un tweet, de la más confiable a la menos. */
-    private fun twitterCandidates(uri: Uri): List<String> {
+    private fun twitterCandidates(uri: Uri, onThumbUrl: (String?) -> Unit): List<String> {
         val path = uri.path ?: ""
         val id = Regex("""/status(?:es)?/(\d+)""").find(path)?.groupValues?.get(1)
             ?: throw UserError("No encontré el tweet en ese link")
@@ -100,6 +144,7 @@ object Downloader {
             }
             if (items.isNotEmpty()) {
                 val chosen = items[((index ?: 1) - 1).coerceIn(0, items.size - 1)]
+                onThumbUrl(thumbUrlFor(chosen))
                 out += urlsFor(chosen)
             }
         }
@@ -108,6 +153,14 @@ object Downloader {
         out += "https://d.fixupx.com$path"
         out += "https://d.fxtwitter.com$path"
         return out
+    }
+
+    private fun thumbUrlFor(item: JSONObject): String? {
+        for (key in listOf("thumbnail_url", "thumbnail")) {
+            val u = item.optString(key)
+            if (u.startsWith("http")) return u
+        }
+        return null
     }
 
     private fun mediaItems(post: JSONObject): List<JSONObject> {
@@ -145,7 +198,7 @@ object Downloader {
         return out
     }
 
-    private fun genericMedia(uri: Uri, host: String): String {
+    private fun genericMedia(uri: Uri, host: String, onThumbUrl: (String?) -> Unit): String {
         val candidates = buildList {
             FIXERS.entries.firstOrNull { host == it.key || host.endsWith("." + it.key) }?.let {
                 add(uri.buildUpon().authority(it.value).build().toString())
@@ -154,17 +207,22 @@ object Downloader {
         }
         for (c in candidates) {
             val found = runCatching { probe(c) }.getOrNull()
-            if (found != null) return found
+            if (found != null) {
+                onThumbUrl(found.thumbUrl)
+                return found.mediaUrl
+            }
         }
         throw UserError("No encontré un video o una imagen en ese link")
     }
 
     /** Devuelve la URL del medio si la página lo es o lo declara en sus etiquetas og. */
-    private fun probe(url: String): String? {
+    private fun probe(url: String): ProbeResult? {
         val conn = open(url, UA_PREVIEW)
         try {
             val type = conn.contentType?.lowercase() ?: ""
-            if (type.startsWith("image/") || type.startsWith("video/")) return conn.url.toString()
+            if (type.startsWith("image/") || type.startsWith("video/")) {
+                return ProbeResult(conn.url.toString(), null)
+            }
             if (!type.contains("html")) return null
             val html = conn.inputStream.use { String(readLimited(it, 1_500_000)) }
             return findMeta(html, conn.url)
@@ -176,7 +234,7 @@ object Downloader {
     private val META = Regex("""<meta\s[^>]*>""", RegexOption.IGNORE_CASE)
     private val ATTR = Regex("""([a-zA-Z:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 
-    private fun findMeta(html: String, base: URL): String? {
+    private fun findMeta(html: String, base: URL): ProbeResult? {
         val tags = HashMap<String, String>()
         META.findAll(html).forEach { m ->
             val attrs = ATTR.findAll(m.value).associate {
@@ -186,13 +244,16 @@ object Downloader {
             val content = attrs["content"]?.takeIf { it.isNotBlank() } ?: return@forEach
             tags.putIfAbsent(key, content.replace("&amp;", "&"))
         }
-        val order = listOf(
-            "og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream",
-            "og:image:secure_url", "og:image", "twitter:image",
-        )
+        val videoOrder = listOf("og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream")
+        val imageOrder = listOf("og:image:secure_url", "og:image", "twitter:image", "twitter:image:src")
         // Las listas de streaming (HLS, DASH) no se pueden abrir como archivo: mejor la imagen.
-        val found = order.firstNotNullOfOrNull { key -> tags[key]?.takeUnless(::isStreamList) } ?: return null
-        return URL(base, found).toString()
+        val video = videoOrder.firstNotNullOfOrNull { key -> tags[key]?.takeUnless(::isStreamList) }
+        val image = imageOrder.firstNotNullOfOrNull { key -> tags[key]?.takeUnless(::isStreamList) }
+        val found = video ?: image ?: return null
+        val mediaUrl = URL(base, found).toString()
+        val thumbUrl = image?.let { runCatching { URL(base, it).toString() }.getOrNull() }
+            ?.takeIf { it != mediaUrl }
+        return ProbeResult(mediaUrl, thumbUrl)
     }
 
     private fun isStreamList(url: String): Boolean {
@@ -200,7 +261,7 @@ object Downloader {
         return path.endsWith(".m3u8") || path.endsWith(".mpd")
     }
 
-    private fun download(url: String, dir: File, onProgress: (Float) -> Unit): File {
+    private fun download(url: String, dir: File, onProgress: (Long, Long) -> Unit): File {
         val conn = open(url, UA_BROWSER)
         try {
             val type = conn.contentType?.lowercase() ?: ""
@@ -209,25 +270,72 @@ object Downloader {
             }
             val length = conn.contentLengthLong
             if (length > MAX_BYTES) throw UserError("El archivo es demasiado grande")
+            if (length > 0) onProgress(0L, length)
             val file = File(dir, "in_${System.currentTimeMillis()}")
             conn.inputStream.use { input ->
                 file.outputStream().use { out ->
                     val buf = ByteArray(64 * 1024)
                     var total = 0L
+                    var lastReport = System.nanoTime() - PROGRESS_INTERVAL_NS
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
                         total += n
                         if (total > MAX_BYTES) throw UserError("El archivo es demasiado grande")
                         out.write(buf, 0, n)
-                        if (length > 0) onProgress((total.toFloat() / length).coerceAtMost(1f))
+                        val now = System.nanoTime()
+                        if (now - lastReport >= PROGRESS_INTERVAL_NS) {
+                            lastReport = now
+                            onProgress(total, length)
+                        }
                     }
+                    if (total > 0) onProgress(total, length)
                 }
             }
             return file
         } finally {
             conn.disconnect()
         }
+    }
+
+    private fun downloadThumb(url: String): Bitmap? {
+        val conn = open(url, UA_BROWSER, connectTimeoutMs = 5_000, readTimeoutMs = 8_000)
+        try {
+            val type = conn.contentType?.lowercase() ?: ""
+            if (type.contains("html")) return null
+            val length = conn.contentLengthLong
+            if (length > THUMB_MAX_BYTES) return null
+            val bytes = conn.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (out.size() + n > THUMB_MAX_BYTES) return null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+            if (bytes.isEmpty()) return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            while (maxDim / (sample * 2) >= THUMB_SIDE) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+            val thumb = StickerRenderer.thumb(decoded, THUMB_SIDE)
+            if (thumb !== decoded) decoded.recycle()
+            return thumb
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun formatMb(bytes: Long): String {
+        val mb = bytes / (1024.0 * 1024.0)
+        return String.format(Locale.US, "%.1f", mb).replace('.', ',')
     }
 
     private fun readText(url: String): String {
@@ -251,13 +359,18 @@ object Downloader {
     }
 
     /** Abre la conexión siguiendo redirecciones (también de http a https). */
-    private fun open(url: String, ua: String): HttpURLConnection {
+    private fun open(
+        url: String,
+        ua: String,
+        connectTimeoutMs: Int = 15_000,
+        readTimeoutMs: Int = 30_000,
+    ): HttpURLConnection {
         var current = URL(url)
         repeat(6) {
             val c = (current.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
-                connectTimeout = 15_000
-                readTimeout = 30_000
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
                 setRequestProperty("User-Agent", ua)
                 setRequestProperty("Accept", "*/*")
             }

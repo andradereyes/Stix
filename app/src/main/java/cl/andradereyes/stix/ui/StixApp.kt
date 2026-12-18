@@ -110,6 +110,8 @@ fun StixApp(vm: MainViewModel) {
                         onPreparePlay = vm::preparePlayback,
                         onLoop = vm::setLoop,
                         onMotion = vm::setMotion,
+                        onSoft = vm::setSoft,
+                        onZoom = vm::zoomStrip,
                         onTransform = vm::setTransform,
                         onSoundOff = vm::soundOff,
                         onSoundVideo = vm::soundFromVideo,
@@ -124,6 +126,8 @@ fun StixApp(vm: MainViewModel) {
                         added = s.added,
                         saved = s.saved,
                         fileOf = vm::stickerFile,
+                        canEdit = vm::canReedit,
+                        onEdit = vm::reedit,
                         onLink = vm::openLink,
                         onPick = {
                             picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
@@ -132,6 +136,7 @@ fun StixApp(vm: MainViewModel) {
                         onEmptyClipboard = { vm.showMessage("No hay nada copiado") },
                         onDelete = vm::delete,
                         onRename = { pack, name -> vm.rename(pack.id, name) },
+                        onRenameSticker = vm::renameSticker,
                         onDismissSaved = vm::dismissSaved,
                     )
                 }

@@ -47,20 +47,23 @@ interface FrameSource : AutoCloseable {
     /** Archivo de video con su pista de sonido, si la tiene. */
     val audioFile: File? get() = null
 
+    /** Archivo del que salió, para guardarlo y poder volver a editar el sticker. */
+    val file: File? get() = null
+
     override fun close() {}
 }
 
 /** Lado mayor con que se guardan los fotogramas de fuentes animadas que no son video. */
 private const val ANIM_SIDE = 720
 
-class StillSource(private val bitmap: Bitmap) : FrameSource {
+class StillSource(private val bitmap: Bitmap, override val file: File? = null) : FrameSource {
     override val width = bitmap.width
     override val height = bitmap.height
     override val durationMs = 0L
     override fun frameAt(ms: Long) = bitmap
 }
 
-class VideoSource(private val file: File) : FrameSource {
+class VideoSource(override val file: File) : FrameSource {
     private val mmr = MediaMetadataRetriever()
     override val audioFile: File? by lazy { file.takeIf { AudioClip.hasAudio(it) } }
     override val durationMs: Long
@@ -172,7 +175,7 @@ class VideoSource(private val file: File) : FrameSource {
 }
 
 @Suppress("DEPRECATION")
-class GifSource(file: File) : FrameSource {
+class GifSource(override val file: File) : FrameSource {
     private val movie: Movie = file.inputStream().buffered().use { Movie.decodeStream(it) }
         ?: throw UserError("No pude leer ese GIF")
     private val scale = min(1f, ANIM_SIDE.toFloat() / max(1, max(movie.width(), movie.height())))
@@ -191,7 +194,7 @@ class GifSource(file: File) : FrameSource {
 }
 
 /** WebP animado (stickers de Telegram, GIFs de algunas páginas): arma cada cuadro sobre un lienzo. */
-class WebpSource(private val anim: AnimatedWebp.Animation) : FrameSource {
+class WebpSource(private val anim: AnimatedWebp.Animation, override val file: File? = null) : FrameSource {
     private val scale = min(1f, ANIM_SIDE.toFloat() / max(anim.width, anim.height))
     override val width = max(1, (anim.width * scale).toInt())
     override val height = max(1, (anim.height * scale).toInt())
@@ -255,11 +258,11 @@ object Sources {
         return when {
             isGif -> {
                 val gif = GifSource(file)
-                if (gif.durationMs > 0) gif else StillSource(gif.frameAt(0).copy(Bitmap.Config.ARGB_8888, false))
+                if (gif.durationMs > 0) gif else StillSource(gif.frameAt(0).copy(Bitmap.Config.ARGB_8888, false), file)
             }
-            isWebp -> AnimatedWebp.read(file.readBytes())?.let { WebpSource(it) } ?: StillSource(decodeStill(file))
+            isWebp -> AnimatedWebp.read(file.readBytes())?.let { WebpSource(it, file) } ?: StillSource(decodeStill(file), file)
             (isMp4Family && !isImageBrand) || isWebm -> VideoSource(file)
-            else -> runCatching { StillSource(decodeStill(file)) }
+            else -> runCatching { StillSource(decodeStill(file), file) }
                 .getOrElse { runCatching { VideoSource(file) }.getOrElse { throw UserError("No reconozco ese archivo") } }
         }
     }

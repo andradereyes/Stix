@@ -67,6 +67,8 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Animation
+import androidx.compose.material.icons.rounded.BlurOn
+import androidx.compose.material.icons.rounded.Hd
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -166,6 +168,8 @@ fun EditorScreen(
     onPreparePlay: () -> Unit,
     onLoop: (LoopMode) -> Unit,
     onMotion: (Motion) -> Unit,
+    onSoft: (Boolean) -> Unit,
+    onZoom: (Long, Long) -> Unit,
     onTransform: (Transform) -> Unit,
     onSoundOff: () -> Unit,
     onSoundVideo: () -> Unit,
@@ -179,12 +183,12 @@ fun EditorScreen(
     val haptic = LocalHapticFeedback.current
 
     // Posición que se ve (con imán) y la "cruda" que siguen los dedos.
-    var shown by remember(ed.source) { mutableStateOf(Transform()) }
-    var raw by remember(ed.source) { mutableStateOf(Transform()) }
+    var shown by remember(ed.source) { mutableStateOf(ed.transform) }
+    var raw by remember(ed.source) { mutableStateOf(ed.transform) }
     var snap by remember { mutableStateOf<Snap?>(null) }
 
     // Historial para deshacer y rehacer.
-    val history = remember(ed.source) { mutableStateListOf(Transform()) }
+    val history = remember(ed.source) { mutableStateListOf(ed.transform) }
     var index by remember(ed.source) { mutableIntStateOf(0) }
     fun commit(t: Transform) {
         if (history[index] == t) return
@@ -571,39 +575,99 @@ fun EditorScreen(
                         MotionRow(ed, (clip * 1000).toLong(), onMotion = {
                             playing = false
                             onMotion(it)
+                        }, onSoft = {
+                            playing = false
+                            onSoft(it)
                         })
                     }
                     val limit = ed.maxMsFor(ed.motion) / 1000f
                     val cutFrom = min(range2.endInclusive, range2.start + limit)
                     fun commitRange() = onRange((range2.start * 1000).toLong(), (range2.endInclusive * 1000).toLong())
+
+                    // Parte del video que se ve en la tira; los videos largos abren con zoom.
+                    var view by remember(ed.source) {
+                        val span = if (totalS > ZOOM_LONG_S) ZOOM_LONG_S else totalS
+                        val mid = (range2.start + range2.endInclusive) / 2
+                        val a = (mid - span / 2).coerceIn(0f, max(0f, totalS - span))
+                        mutableStateOf(a..(a + span))
+                    }
+                    fun minSpan(len: Float) = min(totalS, max(ZOOM_MIN_S, len * 1.25f))
+                    fun follow(r: ClosedFloatingPointRange<Float>) {
+                        var span = max(view.endInclusive - view.start, minSpan(r.endInclusive - r.start))
+                        span = min(span, totalS)
+                        var a = view.start
+                        if (r.start < a) a = r.start
+                        if (r.endInclusive > a + span) a = r.endInclusive - span
+                        a = a.coerceIn(0f, max(0f, totalS - span))
+                        if (a != view.start || a + span != view.endInclusive) view = a..(a + span)
+                    }
+                    LaunchedEffect(range2) { follow(range2) }
+                    LaunchedEffect(view) { onZoom((view.start * 1000).toLong(), (view.endInclusive * 1000).toLong()) }
+                    val v0 = view.start
+                    val span = (view.endInclusive - view.start).coerceAtLeast(0.01f)
+                    fun vf(s: Float) = (s - v0) / span
+                    val zoomed = span < totalS - 0.05f
+                    AnimatedVisibility(zoomed) {
+                        ZoomMap(
+                            viewFrom = v0 / totalS,
+                            viewTo = view.endInclusive / totalS,
+                            start = range2.start / totalS,
+                            end = range2.endInclusive / totalS,
+                        )
+                    }
                     Filmstrip(
                         ed.filmstrip,
-                        start = range2.start / totalS,
-                        end = range2.endInclusive / totalS,
+                        start = vf(range2.start),
+                        end = vf(range2.endInclusive),
                         loaded = if (ed.loadingPlayback) ed.playProgress else null,
-                        // Tocar la tira lleva la selección ahí; arrastrarla la va moviendo.
-                        onTap = { f ->
-                            playing = false
-                            val at = f * totalS
-                            val s = (at - clip / 2).coerceIn(0f, max(0f, totalS - clip))
-                            range2 = s..(s + clip)
-                            commitRange()
-                            onFrame((at * 1000).toLong())
-                            scrub(at)
+                        zoomLayer = ed.zoomWindow?.takeIf { ed.zoomStrip.isNotEmpty() }?.let { (a, b) ->
+                            StripLayer(ed.zoomStrip, a / 1000f / totalS, b / 1000f / totalS)
                         },
-                        onDrag = { df ->
+                        viewFrom = v0 / totalS,
+                        viewTo = view.endInclusive / totalS,
+                        // Tocar o arrastrar la tira deja la selección centrada donde está el dedo.
+                        onSeek = { f, final ->
                             playing = false
-                            val s = (range2.start + df * totalS).coerceIn(0f, max(0f, totalS - clip))
+                            val w = view.endInclusive - view.start
+                            if (!final && w < totalS) {
+                                // Con el dedo en un borde, la vista avanza de a poco hacia ese lado.
+                                val push = when {
+                                    f > 0.92f -> w * 0.015f
+                                    f < 0.08f -> -w * 0.015f
+                                    else -> 0f
+                                }
+                                if (push != 0f) {
+                                    val a = (view.start + push).coerceIn(0f, max(0f, totalS - w))
+                                    view = a..(a + w)
+                                }
+                            }
+                            val at = view.start + f * w
+                            var s = (at - clip / 2).coerceIn(0f, max(0f, totalS - clip))
+                            if (!final && clip <= w) s = s.coerceIn(view.start, view.endInclusive - clip)
                             range2 = s..(s + clip)
+                            follow(range2)
+                            if (final) commitRange()
                             onFrame((s * 1000).toLong())
                             scrub(s)
                         },
                         onDragEnd = { commitRange() },
-                        cutFrom = cutFrom / totalS,
-                        marker = playheadMs?.let { it / 1000f / totalS },
+                        onPinch = { z ->
+                            val mid = (range2.start + range2.endInclusive) / 2
+                            val ns = ((view.endInclusive - view.start) / z).coerceIn(minSpan(clip), totalS)
+                            val a = (mid - ns / 2).coerceIn(0f, max(0f, totalS - ns))
+                            view = a..(a + ns)
+                        },
+                        cutFrom = vf(cutFrom),
+                        marker = playheadMs?.let { vf(it / 1000f) },
                     )
                     if (ed.sound.mode == SoundMode.VIDEO) {
-                        Wave(ed.sound.envelope, start = range2.start / totalS, end = range2.endInclusive / totalS)
+                        Wave(
+                            ed.sound.envelope,
+                            start = range2.start / totalS,
+                            end = range2.endInclusive / totalS,
+                            viewFrom = v0 / totalS,
+                            viewTo = view.endInclusive / totalS,
+                        )
                     }
                     RangeSlider(
                         value = range2,
@@ -616,12 +680,12 @@ fun EditorScreen(
                         onValueChangeFinished = {
                             onRange((range2.start * 1000).toLong(), (range2.endInclusive * 1000).toLong())
                         },
-                        valueRange = 0f..totalS,
+                        valueRange = view,
                         modifier = Modifier.padding(horizontal = 8.dp),
                     )
                     HandleLabels(
-                        start = range2.start / totalS,
-                        end = range2.endInclusive / totalS,
+                        start = vf(range2.start).coerceIn(0f, 1f),
+                        end = vf(range2.endInclusive).coerceIn(0f, 1f),
                         startText = fmt(range2.start),
                         endText = fmt(range2.endInclusive),
                     )
@@ -973,7 +1037,17 @@ private fun Tool(icon: ImageVector, label: String, enabled: Boolean = true, onCl
     }
 }
 
-/** Miniaturas del video; oscurece lo que queda fuera del tramo elegido o marca el fotograma. */
+/** Miniaturas que cubren el tramo [from, to] del video (fracciones del total). */
+private class StripLayer(val thumbs: List<Bitmap>, val from: Float, val to: Float)
+
+/**
+ * Miniaturas del video; oscurece lo que queda fuera del tramo elegido o marca el fotograma.
+ * Con zoom muestra solo [viewFrom, viewTo] del video; las demás posiciones son fracciones
+ * de lo que se ve. Tocar o arrastrar entrega dónde está el dedo; dos dedos cambian el zoom.
+ */
+private const val ZOOM_LONG_S = 30f
+private const val ZOOM_MIN_S = 12f
+
 @Composable
 private fun Filmstrip(
     thumbs: List<Bitmap>,
@@ -983,52 +1057,114 @@ private fun Filmstrip(
     marker: Float? = null,
     /** Cuánto de la vista previa ya está listo (0..1), o null si no se está cargando. */
     loaded: Float? = null,
-    onTap: ((Float) -> Unit)? = null,
-    onDrag: ((Float) -> Unit)? = null,
+    zoomLayer: StripLayer? = null,
+    viewFrom: Float = 0f,
+    viewTo: Float = 1f,
+    onSeek: ((Float, Boolean) -> Unit)? = null,
     onDragEnd: (() -> Unit)? = null,
+    onPinch: ((Float) -> Unit)? = null,
 ) {
     val accent = MaterialTheme.colorScheme.primary
     val cutColor = MaterialTheme.colorScheme.error
     val loadColor = MaterialTheme.colorScheme.tertiary
+    val empty = MaterialTheme.colorScheme.surfaceContainerHigh
     val cut = end - cutFrom > 0.004f
     val selecting = start > 0.001f || end < 0.999f
-    val tap by rememberUpdatedState(onTap)
-    val drag by rememberUpdatedState(onDrag)
+    val seek by rememberUpdatedState(onSeek)
     val dragEnd by rememberUpdatedState(onDragEnd)
+    val pinch by rememberUpdatedState(onPinch)
     val haptic = LocalHapticFeedback.current
+    val base = remember(thumbs) { thumbs.map { it.asImageBitmap() } }
+    val zoomThumbs = zoomLayer?.thumbs
+    val zoomImages = remember(zoomThumbs) { zoomThumbs?.map { it.asImageBitmap() }.orEmpty() }
     Box(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp)
             .height(48.dp)
             .then(
-                if (onTap == null) {
+                if (onSeek == null) {
                     Modifier
                 } else {
-                    Modifier
-                        .pointerInput(Unit) {
-                            detectTapGestures { p ->
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                tap?.invoke((p.x / size.width).coerceIn(0f, 1f))
+                    Modifier.pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val w = size.width.toFloat()
+                            fun at(x: Float) = (x / w).coerceIn(0f, 1f)
+                            // 0: todavía no se sabe, 1: arrastre, 2: zoom con dos dedos
+                            var mode = 0
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                val pressed = ev.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) break
+                                if (pressed.size >= 2 && pinch != null) {
+                                    mode = 2
+                                    val z = ev.calculateZoom()
+                                    if (z != 1f) pinch?.invoke(z)
+                                    ev.changes.forEach { it.consume() }
+                                } else if (mode == 0) {
+                                    val c = pressed[0]
+                                    if (kotlin.math.abs(c.position.x - down.position.x) > viewConfiguration.touchSlop) {
+                                        mode = 1
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        seek?.invoke(at(down.position.x), false)
+                                        seek?.invoke(at(c.position.x), false)
+                                        c.consume()
+                                    }
+                                } else if (mode == 1) {
+                                    val c = pressed[0]
+                                    if (c.positionChanged()) seek?.invoke(at(c.position.x), false)
+                                    c.consume()
+                                }
+                            }
+                            when (mode) {
+                                0 -> {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    seek?.invoke(at(down.position.x), true)
+                                }
+                                1 -> dragEnd?.invoke()
                             }
                         }
-                        .pointerInput(Unit) {
-                            detectHorizontalDragGestures(
-                                onDragEnd = { dragEnd?.invoke() },
-                                onDragCancel = { dragEnd?.invoke() },
-                            ) { change, amount ->
-                                change.consume()
-                                drag?.invoke(amount / size.width)
-                            }
-                        }
+                    }
                 }
             )
             .clip(RoundedCornerShape(14.dp))
             .drawWithContent {
+                val span = (viewTo - viewFrom).coerceAtLeast(1e-4f)
+                fun drawLayer(images: List<androidx.compose.ui.graphics.ImageBitmap>, from: Float, to: Float) {
+                    if (images.isEmpty()) return
+                    val cell = (to - from) / images.size
+                    images.forEachIndexed { i, img ->
+                        val l = ((from + cell * i - viewFrom) / span * size.width)
+                        val r = ((from + cell * (i + 1) - viewFrom) / span * size.width)
+                        if (r < 0f || l > size.width) return@forEachIndexed
+                        val cw = r - l
+                        // Recorte centrado para llenar la celda sin deformar.
+                        val cellRatio = cw / size.height
+                        val imgRatio = img.width.toFloat() / img.height
+                        val (sw, sh) = if (imgRatio > cellRatio) {
+                            (img.height * cellRatio).toInt().coerceAtLeast(1) to img.height
+                        } else {
+                            img.width to (img.width / cellRatio).toInt().coerceAtLeast(1)
+                        }
+                        drawImage(
+                            img,
+                            srcOffset = androidx.compose.ui.unit.IntOffset((img.width - sw) / 2, (img.height - sh) / 2),
+                            srcSize = androidx.compose.ui.unit.IntSize(sw, sh),
+                            dstOffset = androidx.compose.ui.unit.IntOffset(l.roundToInt(), 0),
+                            dstSize = androidx.compose.ui.unit.IntSize((r.roundToInt() - l.roundToInt()).coerceAtLeast(1), size.height.roundToInt()),
+                        )
+                    }
+                }
+                drawRect(empty)
+                drawLayer(base, 0f, 1f)
+                if (zoomLayer != null) drawLayer(zoomImages, zoomLayer.from, zoomLayer.to)
                 drawContent()
                 val dim = Color.Black.copy(alpha = 0.55f)
-                drawRect(dim, Offset.Zero, Size(size.width * start, size.height))
-                drawRect(dim, Offset(size.width * end, 0f), Size(size.width * (1f - end), size.height))
+                val s = start.coerceIn(0f, 1f)
+                val e = end.coerceIn(0f, 1f)
+                drawRect(dim, Offset.Zero, Size(size.width * s, size.height))
+                drawRect(dim, Offset(size.width * e, 0f), Size(size.width * (1f - e), size.height))
                 if (selecting) {
                     // Marco de la selección, para que se vea qué parte se puede arrastrar.
                     val stroke = 3.dp.toPx()
@@ -1067,39 +1203,49 @@ private fun Filmstrip(
                     }
                     drawLine(cutColor, Offset(left, 0f), Offset(left, size.height), 2.dp.toPx())
                 }
-                if (marker != null) {
+                if (marker != null && marker in 0f..1f) {
                     val x = (size.width * marker).coerceIn(2.dp.toPx(), size.width - 2.dp.toPx())
                     drawLine(Color.White, Offset(x, 0f), Offset(x, size.height), 5.dp.toPx())
                     drawLine(accent, Offset(x, 0f), Offset(x, size.height), 3.dp.toPx())
                 }
             }
     ) {
-        if (thumbs.isEmpty()) {
-            Box(Modifier.fillMaxSize().shimmer())
-        } else {
-            Row(Modifier.fillMaxSize()) {
-                thumbs.forEach { b ->
-                    Image(
-                        bitmap = b.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
-                }
-            }
-        }
+        if (thumbs.isEmpty()) Box(Modifier.fillMaxSize().shimmer())
         if (cut) {
-            Row(Modifier.fillMaxSize()) {
-                if (cutFrom > 0f) Spacer(Modifier.weight(cutFrom))
-                Box(Modifier.weight(end - cutFrom).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.ContentCut, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+            val l = cutFrom.coerceIn(0f, 1f)
+            val r = end.coerceIn(l, 1f)
+            if (r - l > 0.01f) {
+                Row(Modifier.fillMaxSize()) {
+                    if (l > 0f) Spacer(Modifier.weight(l))
+                    Box(Modifier.weight(r - l).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.ContentCut, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
+                    if (r < 1f) Spacer(Modifier.weight(1f - r))
                 }
-                if (end < 1f) Spacer(Modifier.weight(1f - end))
             }
         }
     }
 }
 
+/** Con zoom: dónde está lo que se ve (gris) y la selección (azul) dentro del video entero. */
+@Composable
+private fun ZoomMap(viewFrom: Float, viewTo: Float, start: Float, end: Float) {
+    val track = MaterialTheme.colorScheme.surfaceContainerHighest
+    val win = MaterialTheme.colorScheme.onSurfaceVariant
+    val sel = MaterialTheme.colorScheme.primary
+    Canvas(Modifier.fillMaxWidth().padding(horizontal = 8.dp).padding(bottom = 8.dp).height(8.dp)) {
+        val h = 4.dp.toPx()
+        val y = (size.height - h) / 2
+        drawRoundRect(track, Offset(0f, y), Size(size.width, h), CornerRadius(h / 2))
+        drawRoundRect(
+            win.copy(alpha = 0.7f),
+            Offset(size.width * viewFrom, 0f),
+            Size(size.width * (viewTo - viewFrom), size.height),
+            CornerRadius(size.height / 2),
+        )
+        drawRoundRect(sel, Offset(size.width * start, y), Size((size.width * (end - start)).coerceAtLeast(h), h), CornerRadius(h / 2))
+    }
+}
 /**
  * Forma de onda del sonido; lo que queda fuera de [start, end] se apaga.
  * Con [onDrag], arrastrar mueve el tramo (entrega cuánto se movió, como fracción del total).
@@ -1110,6 +1256,8 @@ private fun Wave(
     start: Float,
     end: Float,
     tall: Boolean = false,
+    viewFrom: Float = 0f,
+    viewTo: Float = 1f,
     onDrag: ((Float) -> Unit)? = null,
 ) {
     val on = MaterialTheme.colorScheme.tertiary
@@ -1138,11 +1286,16 @@ private fun Wave(
             drawRoundRect(off, cornerRadius = CornerRadius(4.dp.toPx()))
             return@Canvas
         }
+        // Con zoom solo se dibujan las barras del tramo visible.
+        val i0 = (viewFrom * env.size).toInt().coerceIn(0, env.size - 1)
+        val i1 = kotlin.math.ceil(viewTo * env.size).toInt().coerceIn(i0 + 1, env.size)
+        val count = i1 - i0
         val gap = 2.dp.toPx()
-        val bar = (size.width - gap * (env.size - 1)) / env.size
-        env.forEachIndexed { i, v ->
-            val x = i * (bar + gap)
-            val mid = (x + bar / 2) / size.width
+        val bar = (size.width - gap * (count - 1)) / count
+        for (i in i0 until i1) {
+            val v = env[i]
+            val x = (i - i0) * (bar + gap)
+            val mid = (i + 0.5f) / env.size
             val hgt = max(size.height * 0.12f, size.height * v)
             drawRoundRect(
                 if (mid in start..end) on else off,
@@ -1170,11 +1323,12 @@ private fun TimeLabels(left: String, right: String, rightColor: Color? = null) {
 
 /** Largo, equilibrado o fluido: la chispa marca el que eligió la app, el azul el que elegiste tú. */
 @Composable
-private fun MotionRow(ed: EditorState, lenMs: Long, onMotion: (Motion) -> Unit) {
+private fun MotionRow(ed: EditorState, lenMs: Long, onMotion: (Motion) -> Unit, onSoft: (Boolean) -> Unit) {
     val c = MaterialTheme.colorScheme
     val measured = ed.plan != null
+    Column(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp).padding(top = 4.dp, bottom = 12.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp).padding(top = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Motion.entries.forEach { m ->
@@ -1241,6 +1395,35 @@ private fun MotionRow(ed: EditorState, lenMs: Long, onMotion: (Motion) -> Unit) 
                 }
             }
         }
+    }
+    // Nítido o suave: suave pesa menos y deja más segundos en cada modo.
+    Row(
+        Modifier
+            .align(Alignment.CenterHorizontally)
+            .padding(top = 10.dp)
+            .clip(CircleShape)
+            .background(c.surfaceContainerHigh)
+            .padding(3.dp),
+    ) {
+        listOf(false to Icons.Rounded.Hd, true to Icons.Rounded.BlurOn).forEach { (soft, icon) ->
+            val on = ed.soft == soft
+            Box(
+                Modifier
+                    .size(width = 48.dp, height = 30.dp)
+                    .clip(CircleShape)
+                    .background(if (on) c.surfaceContainerHighest else Color.Transparent)
+                    .clickable(enabled = !on) { onSoft(soft) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    icon,
+                    contentDescription = if (soft) "Suave" else "Nítido",
+                    tint = if (on) c.onSurface else c.onSurfaceVariant,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+        }
+    }
     }
 }
 

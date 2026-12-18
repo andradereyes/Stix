@@ -1,13 +1,20 @@
 package cl.andradereyes.stix.ui
 
+import android.media.MediaPlayer
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -51,32 +58,46 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -114,80 +135,141 @@ fun HomeScreen(
     added: Set<String>,
     saved: Saved?,
     fileOf: (Pack, String) -> File,
+    canEdit: (Pack, String) -> Boolean,
+    onEdit: (Pack, String) -> Unit,
     onLink: (String) -> Unit,
     onPick: () -> Unit,
     onEmptyClipboard: () -> Unit,
     onAdd: (Pack) -> Unit,
     onDelete: (Pack, String) -> Unit,
     onRename: (Pack, String) -> Unit,
+    onRenameSticker: (Pack, String, String) -> Unit,
     onDismissSaved: () -> Unit,
 ) {
-    var preview by remember { mutableStateOf<Pair<Pack, String>?>(null) }
+    var menuTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var renaming by remember { mutableStateOf<Pack?>(null) }
+    var renamingSticker by remember { mutableStateOf<Pair<Pack, String>?>(null) }
+    var player by remember { mutableStateOf<MediaPlayer?>(null) }
     val bars = WindowInsets.systemBars.asPaddingValues()
 
-    val focus = LocalFocusManager.current
-    Box(Modifier.fillMaxSize()) {
-        PaperBackground()
-
-        LazyVerticalStaggeredGrid(
-            columns = StaggeredGridCells.Adaptive(PACK_MIN_WIDTH),
-            modifier = Modifier
-                .fillMaxSize()
-                // Tocar fuera de la barra o deslizar la lista baja el teclado.
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                        focus.clearFocus()
-                    }
-                },
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = bars.calculateTopPadding() + 16.dp,
-                bottom = bars.calculateBottomPadding() + 120.dp,
-            ),
-            verticalItemSpacing = 14.dp,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            if (packs.isEmpty()) {
-                item(key = "empty", span = StaggeredGridItemSpan.FullLine) { EmptyState() }
-            }
-            items(packs.asReversed(), key = { it.id }) { pack ->
-                PackCard(
-                    pack = pack,
-                    added = pack.id in added,
-                    fileOf = fileOf,
-                    onAdd = { onAdd(pack) },
-                    onOpen = { name -> preview = pack to name },
-                    onRename = { renaming = pack },
-                )
-            }
+    fun stopSound() {
+        player?.let {
+            runCatching { it.stop() }
+            runCatching { it.release() }
         }
-
-        InputDock(
-            onLink = onLink,
-            onPick = onPick,
-            onEmptyClipboard = onEmptyClipboard,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-                .widthIn(max = 560.dp),
-        )
+        player = null
     }
 
-    preview?.let { (pack, name) ->
-        StickerSheet(
-            file = fileOf(pack, name),
-            hasSound = name in pack.sounds,
-            onDismiss = { preview = null },
-            onDelete = {
-                preview = null
-                onDelete(pack, name)
-            },
-        )
+    fun playSound(file: File) {
+        stopSound()
+        player = runCatching {
+            MediaPlayer().apply {
+                setDataSource(file.path)
+                setOnCompletionListener { mp ->
+                    mp.release()
+                    if (player === mp) player = null
+                }
+                setOnErrorListener { mp, _, _ ->
+                    mp.release()
+                    if (player === mp) player = null
+                    true
+                }
+                prepare()
+                start()
+            }
+        }.getOrNull()
+    }
+
+    DisposableEffect(Unit) { onDispose { stopSound() } }
+
+    LaunchedEffect(packs, menuTarget) {
+        val t = menuTarget ?: return@LaunchedEffect
+        if (packs.none { it.id == t.first && t.second in it.stickers }) {
+            stopSound()
+            menuTarget = null
+        }
+    }
+
+    val focus = LocalFocusManager.current
+    val menuBlur by animateDpAsState(if (menuTarget != null) 10.dp else 0.dp, tween(200), label = "menuBlur")
+    Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().blur(menuBlur)) {
+            PaperBackground()
+
+            LazyVerticalStaggeredGrid(
+                columns = StaggeredGridCells.Adaptive(PACK_MIN_WIDTH),
+                modifier = Modifier
+                    .fillMaxSize()
+                    // Tocar fuera de la barra o deslizar la lista baja el teclado.
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            focus.clearFocus()
+                        }
+                    },
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = bars.calculateTopPadding() + 16.dp,
+                    bottom = bars.calculateBottomPadding() + 120.dp,
+                ),
+                verticalItemSpacing = 14.dp,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                if (packs.isEmpty()) {
+                    item(key = "empty", span = StaggeredGridItemSpan.FullLine) { EmptyState() }
+                }
+                items(packs.asReversed(), key = { it.id }) { pack ->
+                    PackCard(
+                        pack = pack,
+                        added = pack.id in added,
+                        menuSticker = if (menuTarget?.first == pack.id) menuTarget?.second else null,
+                        fileOf = fileOf,
+                        canEdit = { name -> canEdit(pack, name) },
+                        onEdit = { name -> onEdit(pack, name) },
+                        onPick = onPick,
+                        onAdd = { onAdd(pack) },
+                        onOpenMenu = { name -> menuTarget = pack.id to name },
+                        onDismissMenu = {
+                            stopSound()
+                            menuTarget = null
+                        },
+                        onPlaySound = ::playSound,
+                        onRename = { renaming = pack },
+                        onRenameSticker = { name ->
+                            stopSound()
+                            menuTarget = null
+                            renamingSticker = pack to name
+                        },
+                        onDeleteSticker = { name ->
+                            stopSound()
+                            menuTarget = null
+                            onDelete(pack, name)
+                        },
+                    )
+                }
+            }
+
+            InputDock(
+                onLink = onLink,
+                onPick = onPick,
+                onEmptyClipboard = onEmptyClipboard,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .widthIn(max = 560.dp),
+            )
+        }
+
+        AnimatedVisibility(
+            visible = menuTarget != null,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(150)),
+        ) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.28f)))
+        }
     }
 
     renaming?.let { pack ->
@@ -200,6 +282,17 @@ fun HomeScreen(
                 renaming = null
             },
             onDismiss = { renaming = null },
+        )
+    }
+
+    renamingSticker?.let { (pack, name) ->
+        StickerNameSheet(
+            initial = pack.titleOf(name),
+            onDone = { title ->
+                onRenameSticker(pack, name, title)
+                renamingSticker = null
+            },
+            onDismiss = { renamingSticker = null },
         )
     }
 
@@ -345,10 +438,18 @@ private fun EmptyState() {
 private fun PackCard(
     pack: Pack,
     added: Boolean,
+    menuSticker: String?,
     fileOf: (Pack, String) -> File,
+    canEdit: (String) -> Boolean,
+    onEdit: (String) -> Unit,
+    onPick: () -> Unit,
     onAdd: () -> Unit,
-    onOpen: (String) -> Unit,
+    onOpenMenu: (String) -> Unit,
+    onDismissMenu: () -> Unit,
+    onPlaySound: (File) -> Unit,
     onRename: () -> Unit,
+    onRenameSticker: (String) -> Unit,
+    onDeleteSticker: (String) -> Unit,
 ) {
     Surface(
         shape = RoundedCornerShape(26.dp),
@@ -359,27 +460,78 @@ private fun PackCard(
         Column(Modifier.padding(12.dp)) {
             PackHeader(pack, added, onAdd, onRename)
             Spacer(Modifier.height(10.dp))
-            StickerGrid(pack, fileOf, onOpen)
+            StickerGrid(
+                pack = pack,
+                menuSticker = menuSticker,
+                fileOf = fileOf,
+                canEdit = canEdit,
+                onEdit = onEdit,
+                onPick = onPick,
+                onOpenMenu = onOpenMenu,
+                onDismissMenu = onDismissMenu,
+                onPlaySound = onPlaySound,
+                onRenameSticker = onRenameSticker,
+                onDeleteSticker = onDeleteSticker,
+            )
         }
     }
 }
 
+private sealed interface GridCell {
+    data class Sticker(val name: String) : GridCell
+    data class Empty(val primary: Boolean) : GridCell
+}
+
 /** Cuadrícula que pone más o menos stickers por fila según el ancho disponible. */
 @Composable
-private fun StickerGrid(pack: Pack, fileOf: (Pack, String) -> File, onOpen: (String) -> Unit) {
+private fun StickerGrid(
+    pack: Pack,
+    menuSticker: String?,
+    fileOf: (Pack, String) -> File,
+    canEdit: (String) -> Boolean,
+    onEdit: (String) -> Unit,
+    onPick: () -> Unit,
+    onOpenMenu: (String) -> Unit,
+    onDismissMenu: () -> Unit,
+    onPlaySound: (File) -> Unit,
+    onRenameSticker: (String) -> Unit,
+    onDeleteSticker: (String) -> Unit,
+) {
+    val missing = (StickerStore.MIN_PER_PACK - pack.stickers.size).coerceAtLeast(0)
+    val cells = buildList<GridCell> {
+        pack.stickers.asReversed().forEach { add(GridCell.Sticker(it)) }
+        repeat(missing) { i -> add(GridCell.Empty(primary = i == 0)) }
+    }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val gap = 7.dp
         val columns = columnsFor(maxWidth, gap)
         Column(verticalArrangement = Arrangement.spacedBy(gap)) {
-            pack.stickers.asReversed().chunked(columns).forEach { row ->
+            cells.chunked(columns).forEach { row ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    row.forEach { name ->
-                        StickerCell(
-                            file = fileOf(pack, name),
-                            hasSound = name in pack.sounds,
-                            onClick = { onOpen(name) },
-                            modifier = Modifier.weight(1f),
-                        )
+                    row.forEach { cell ->
+                        when (cell) {
+                            is GridCell.Sticker -> {
+                                val name = cell.name
+                                StickerCell(
+                                    file = fileOf(pack, name),
+                                    version = pack.version,
+                                    title = pack.titleOf(name),
+                                    soundFile = pack.sounds[name]?.let { fileOf(pack, it) },
+                                    menuOpen = menuSticker == name,
+                                    onClick = { if (canEdit(name)) onEdit(name) else onOpenMenu(name) },
+                                    onLongClick = { onOpenMenu(name) },
+                                    onDismissMenu = onDismissMenu,
+                                    onPlaySound = onPlaySound,
+                                    onRename = { onRenameSticker(name) },
+                                    onDelete = { onDeleteSticker(name) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            is GridCell.Empty -> EmptyStickerCell(
+                                onClick = if (cell.primary) onPick else null,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                     repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                 }
@@ -421,8 +573,10 @@ private fun PackHeader(pack: Pack, added: Boolean, onAdd: () -> Unit, onRename: 
         }
         Spacer(Modifier.width(8.dp))
         when {
-            // WhatsApp exige mínimo 3 stickers por pack: los puntos muestran cuánto falta.
-            n < StickerStore.MIN_PER_PACK -> ProgressDots(n, Modifier.padding(end = 8.dp))
+            // WhatsApp exige mínimo 3 stickers por pack: el botón queda apagado con los puntos adentro.
+            n < StickerStore.MIN_PER_PACK -> Button(onClick = {}, enabled = false) {
+                ProgressDots(n, emptyColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.22f))
+            }
             added && pack.needsUpdate -> {
                 // Pulso suave para que se note que hay cambios por mandar.
                 val pulse by rememberInfiniteTransition(label = "pulse").animateFloat(
@@ -462,34 +616,183 @@ private fun PackHeader(pack: Pack, added: Boolean, onAdd: () -> Unit, onRename: 
 }
 
 @Composable
-private fun ProgressDots(n: Int, modifier: Modifier = Modifier) {
+private fun ProgressDots(
+    n: Int,
+    modifier: Modifier = Modifier,
+    emptyColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+) {
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = modifier) {
         repeat(StickerStore.MIN_PER_PACK) { i ->
             Box(
                 Modifier
-                    .size(10.dp)
+                    .size(9.dp)
                     .clip(CircleShape)
-                    .background(
-                        if (i < n) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.surfaceVariant
-                    )
+                    .background(if (i < n) MaterialTheme.colorScheme.primary else emptyColor)
             )
         }
     }
 }
 
 @Composable
-private fun StickerCell(file: File, hasSound: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+private fun EmptyStickerCell(onClick: (() -> Unit)?, modifier: Modifier = Modifier) {
+    val borderColor = MaterialTheme.colorScheme.outlineVariant
+    val shape = RoundedCornerShape(18.dp)
     Box(
         modifier = modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(18.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .clickable(onClick = onClick)
-            .padding(6.dp),
+            .clip(shape)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .drawBehind {
+                val stroke = 1.5.dp.toPx()
+                val half = stroke / 2f
+                val radius = (18.dp.toPx() - half).coerceAtLeast(0f)
+                drawRoundRect(
+                    color = borderColor,
+                    topLeft = Offset(half, half),
+                    size = Size(size.width - stroke, size.height - stroke),
+                    cornerRadius = CornerRadius(radius, radius),
+                    style = Stroke(
+                        width = stroke,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 5.dp.toPx())),
+                    ),
+                )
+            },
+        contentAlignment = Alignment.Center,
     ) {
-        StickerImage(file, Modifier.fillMaxSize())
-        if (hasSound) SoundBadge(Modifier.align(Alignment.BottomEnd).offset(x = 3.dp, y = 3.dp))
+        if (onClick != null) {
+            Icon(
+                Icons.Rounded.Add,
+                contentDescription = "Elegir de la galería",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(24.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun StickerCell(
+    file: File,
+    version: Int,
+    title: String,
+    soundFile: File?,
+    menuOpen: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onDismissMenu: () -> Unit,
+    onPlaySound: (File) -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptic = LocalHapticFeedback.current
+    Box(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(RoundedCornerShape(18.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onLongClick()
+                    },
+                )
+                .padding(6.dp),
+        ) {
+            key(version) { StickerImage(file, Modifier.fillMaxSize()) }
+            if (soundFile != null) SoundBadge(Modifier.align(Alignment.BottomEnd).offset(x = 3.dp, y = 3.dp))
+        }
+        StickerMenu(
+            expanded = menuOpen,
+            file = file,
+            version = version,
+            title = title,
+            soundFile = soundFile,
+            onDismiss = onDismissMenu,
+            onPlaySound = onPlaySound,
+            onRename = onRename,
+            onDelete = onDelete,
+        )
+    }
+}
+
+@Composable
+private fun StickerMenu(
+    expanded: Boolean,
+    file: File,
+    version: Int,
+    title: String,
+    soundFile: File?,
+    onDismiss: () -> Unit,
+    onPlaySound: (File) -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var confirmDelete by remember(expanded) { mutableStateOf(false) }
+    val c = MaterialTheme.colorScheme
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(22.dp),
+        containerColor = c.surfaceContainerLowest,
+        shadowElevation = 12.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .widthIn(min = 188.dp, max = 240.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(c.surfaceContainerHigh)
+                    .padding(3.dp),
+            ) {
+                key(version) { StickerImage(file, Modifier.fillMaxSize()) }
+            }
+            Spacer(Modifier.width(10.dp))
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        HorizontalDivider(color = c.outlineVariant.copy(alpha = 0.6f))
+        if (soundFile != null) {
+            DropdownMenuItem(
+                text = { Text("Escuchar") },
+                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null) },
+                onClick = { onPlaySound(soundFile) },
+            )
+        }
+        DropdownMenuItem(
+            text = { Text("Renombrar") },
+            leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+            onClick = onRename,
+        )
+        DropdownMenuItem(
+            text = {
+                Text(
+                    if (confirmDelete) "¿Borrar?" else "Borrar",
+                    fontWeight = if (confirmDelete) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            },
+            leadingIcon = { Icon(Icons.Rounded.Delete, contentDescription = null) },
+            colors = MenuDefaults.itemColors(
+                textColor = if (confirmDelete) c.onErrorContainer else c.error,
+                leadingIconColor = if (confirmDelete) c.onErrorContainer else c.error,
+            ),
+            modifier = if (confirmDelete) Modifier.background(c.errorContainer) else Modifier,
+            onClick = { if (confirmDelete) onDelete() else confirmDelete = true },
+        )
     }
 }
 
@@ -511,46 +814,43 @@ private fun SoundBadge(modifier: Modifier = Modifier) {
     }
 }
 
-/** Vista grande de un sticker, con la opción de borrarlo. */
+/** Hoja para cambiar el nombre interno de un sticker. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun StickerSheet(file: File, hasSound: Boolean, onDismiss: () -> Unit, onDelete: () -> Unit) {
-    var confirm by remember { mutableStateOf(false) }
+private fun StickerNameSheet(
+    initial: String,
+    onDone: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var value by remember(initial) {
+        mutableStateOf(TextFieldValue(initial, TextRange(0, initial.length)))
+    }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    fun done() {
+        val clean = StickerStore.cleanName(value.text)
+        if (clean != null) onDone(clean) else onDismiss()
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
     ) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp),
+            Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            val c = MaterialTheme.colorScheme
-            Box(
-                Modifier
-                    .widthIn(max = 360.dp)
-                    .fillMaxWidth(0.8f)
-                    .aspectRatio(1f)
-                    .clip(RoundedCornerShape(28.dp))
-                    .checkerboard(c.surfaceContainerHigh, c.surfaceContainerHighest)
-                    .padding(12.dp)
-            ) {
-                StickerImage(file, Modifier.fillMaxSize())
-                if (hasSound) SoundBadge(Modifier.align(Alignment.BottomEnd))
-            }
-            Spacer(Modifier.height(20.dp))
-            Button(
-                onClick = { if (confirm) onDelete() else confirm = true },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (confirm) c.error else c.errorContainer,
-                    contentColor = if (confirm) c.onError else c.onErrorContainer,
-                ),
-                modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth().height(52.dp),
-            ) {
-                Icon(Icons.Rounded.Delete, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text(if (confirm) "¿Borrar?" else "Borrar")
-            }
+            NameInputRow(
+                value = value,
+                onValueChange = { if (it.text.length <= StickerStore.MAX_NAME) value = it },
+                focus = focus,
+                onDone = ::done,
+            )
         }
     }
 }
@@ -606,40 +906,56 @@ private fun NameSheet(
                 }
                 Spacer(Modifier.height(18.dp))
             }
-            Row(
-                Modifier.widthIn(max = 480.dp).fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    Modifier
-                        .weight(1f)
-                        .height(52.dp)
-                        .clip(RoundedCornerShape(26.dp))
-                        .background(c.surfaceContainerHigh)
-                        .padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Rounded.Edit, contentDescription = null, tint = c.onSurfaceVariant, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(10.dp))
-                    BasicTextField(
-                        value = value,
-                        onValueChange = { if (it.text.length <= StickerStore.MAX_NAME) value = it },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.titleMedium.copy(color = c.onSurface),
-                        cursorBrush = SolidColor(c.primary),
-                        keyboardOptions = KeyboardOptions(
-                            capitalization = KeyboardCapitalization.Sentences,
-                            imeAction = ImeAction.Done,
-                        ),
-                        keyboardActions = KeyboardActions(onDone = { done() }),
-                        modifier = Modifier.weight(1f).focusRequester(focus),
-                    )
-                }
-                Spacer(Modifier.width(10.dp))
-                FilledIconButton(onClick = { done() }, modifier = Modifier.size(52.dp)) {
-                    Icon(Icons.Rounded.Check, contentDescription = "Listo")
-                }
-            }
+            NameInputRow(
+                value = value,
+                onValueChange = { if (it.text.length <= StickerStore.MAX_NAME) value = it },
+                focus = focus,
+                onDone = ::done,
+            )
+        }
+    }
+}
+
+@Composable
+private fun NameInputRow(
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    focus: FocusRequester,
+    onDone: () -> Unit,
+) {
+    val c = MaterialTheme.colorScheme
+    Row(
+        Modifier.widthIn(max = 480.dp).fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            Modifier
+                .weight(1f)
+                .height(52.dp)
+                .clip(RoundedCornerShape(26.dp))
+                .background(c.surfaceContainerHigh)
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Rounded.Edit, contentDescription = null, tint = c.onSurfaceVariant, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.titleMedium.copy(color = c.onSurface),
+                cursorBrush = SolidColor(c.primary),
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Sentences,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(onDone = { onDone() }),
+                modifier = Modifier.weight(1f).focusRequester(focus),
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        FilledIconButton(onClick = onDone, modifier = Modifier.size(52.dp)) {
+            Icon(Icons.Rounded.Check, contentDescription = "Listo")
         }
     }
 }
