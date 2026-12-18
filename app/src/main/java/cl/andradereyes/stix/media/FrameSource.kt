@@ -8,6 +8,7 @@ import android.media.MediaMetadataRetriever
 import cl.andradereyes.stix.UserError
 import java.io.File
 import kotlin.math.max
+import kotlin.math.min
 
 /** Algo de donde sacar fotogramas: foto, GIF o video. */
 interface FrameSource : AutoCloseable {
@@ -19,6 +20,14 @@ interface FrameSource : AutoCloseable {
 
     /** El bitmap devuelto puede reutilizarse en la siguiente llamada. */
     fun frameAt(ms: Long): Bitmap
+
+    /**
+     * Fotogramas de varios momentos (ms, en orden creciente), de lado mayor cercano a [maxSide].
+     * Si [onFrame] devuelve false, se detiene. El bitmap puede reutilizarse después de la llamada.
+     */
+    fun framesAt(timesMs: List<Long>, maxSide: Int, onFrame: (Int, Bitmap) -> Boolean) {
+        for ((i, t) in timesMs.withIndex()) if (!onFrame(i, frameAt(t))) return
+    }
 
     /** Archivo de video con su pista de sonido, si la tiene. */
     val audioFile: File? get() = null
@@ -70,6 +79,35 @@ class VideoSource(private val file: File) : FrameSource {
 
     override fun frameAt(ms: Long): Bitmap =
         grab(ms.coerceIn(0L, max(0L, durationMs - 1))) ?: first
+
+    private val rotation: Int =
+        mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+
+    /** Si la lectura de una pasada falla en este teléfono, sigue fotograma por fotograma. */
+    @Volatile
+    private var sequentialFailed = false
+
+    override fun framesAt(timesMs: List<Long>, maxSide: Int, onFrame: (Int, Bitmap) -> Boolean) {
+        var done = 0
+        var stopped = false
+        var callerError: Throwable? = null
+        if (!sequentialFailed) {
+            runCatching {
+                VideoFrames.read(file, timesMs, min(maxSide, MAX_SIDE), rotation) { i, b ->
+                    done = i + 1
+                    try {
+                        onFrame(i, b).also { if (!it) stopped = true }
+                    } catch (e: Throwable) {
+                        callerError = e
+                        throw e
+                    }
+                }
+            }.onFailure { if (callerError == null) sequentialFailed = true }
+        }
+        callerError?.let { throw it }
+        if (stopped) return
+        for (i in done until timesMs.size) if (!onFrame(i, frameAt(timesMs[i]))) return
+    }
 
     override fun close() {
         runCatching { mmr.release() }

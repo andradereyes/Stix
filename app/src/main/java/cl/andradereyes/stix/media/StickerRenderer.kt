@@ -5,10 +5,12 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import cl.andradereyes.stix.UserError
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -39,9 +41,15 @@ object StickerRenderer {
     const val SIZE = 512
     private const val MAX_STATIC_BYTES = 100 * 1024
     private const val MAX_ANIM_BYTES = 500 * 1024
-    /** Duración máxima del sticker terminado. */
-    const val MAX_ANIM_MS = 5_000L
+    /** Duración máxima del sticker terminado (lo que permite WhatsApp). */
+    const val MAX_ANIM_MS = 10_000L
+    /** Tramo que se propone al abrir un video: corto, para que salga fluido. */
+    const val DEFAULT_CLIP_MS = 5_000L
     private const val MIN_FRAME_MS = 20
+    private const val SOURCE_SIDE = 720
+
+    /** Cuadros por segundo posibles, de más fluido a menos. */
+    val FPS_STEPS = listOf(24, 20, 15, 12, 10, 8, 6)
 
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
 
@@ -92,10 +100,42 @@ object StickerRenderer {
         return last
     }
 
+    /** El bumerán repite casi todos los fotogramas: el archivo final pesa casi el doble. */
+    private fun weight(loop: LoopMode) = if (loop == LoopMode.BOOMERANG) 2.0 else 1.0
+
     /**
-     * WhatsApp pide WebP animado de 512x512 y máximo 500 KB. Aquí además se limita a 5 s.
-     * Baja calidad y fps hasta que quepa. Si un intento se pasa por mucho, salta varios niveles.
-     * onProgress recibe (número de intento, avance 0..1).
+     * Cuántos cuadros por segundo caben en 500 KB para este tramo: comprime unos pocos cuadros de
+     * muestra y calcula. Es una estimación; al crear el sticker se baja más si no cabe.
+     */
+    suspend fun estimateFps(source: FrameSource, startMs: Long, endMs: Long, loop: LoopMode): Int {
+        val duration = (endMs - startMs).coerceIn(200L, maxClipMs(loop))
+        val fill = Transform(scale = max(source.width, source.height).toFloat() / max(1, min(source.width, source.height)))
+        val canvas = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        val samples = 5
+        val times = List(samples) { i -> startMs + duration * (2 * i + 1) / (2 * samples) }
+        var bytes = 0L
+        var count = 0
+        val job = currentCoroutineContext()[Job]
+        source.framesAt(times, SOURCE_SIDE) { _, bmp ->
+            render(bmp, fill, canvas)
+            bytes += compress(canvas, ESTIMATE_QUALITY).size
+            count++
+            job?.isActive != false
+        }
+        currentCoroutineContext().ensureActive()
+        if (count == 0) return FPS_STEPS.last()
+        val perFrame = bytes.toDouble() / count
+        val fits = MAX_ANIM_BYTES * 0.9 / weight(loop) / perFrame
+        val fps = fits / (duration / 1000.0)
+        return FPS_STEPS.firstOrNull { it <= fps } ?: FPS_STEPS.last()
+    }
+
+    private const val ESTIMATE_QUALITY = 60
+
+    /**
+     * WhatsApp pide WebP animado de 512x512, máximo 500 KB y 10 s.
+     * Parte en [fps] y baja calidad y luego fps hasta que quepa. Si un intento se pasa por mucho,
+     * salta varios niveles. onProgress recibe (número de intento, avance 0..1).
      */
     suspend fun encodeAnimated(
         source: FrameSource,
@@ -103,28 +143,33 @@ object StickerRenderer {
         startMs: Long,
         endMs: Long,
         loop: LoopMode,
+        fps: Int,
         onProgress: (Int, Float) -> Unit,
     ): ByteArray {
         val duration = (endMs - startMs).coerceIn(200L, maxClipMs(loop))
         val canvas = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
-        val plans = listOf(15 to 75, 12 to 60, 12 to 45, 10 to 35, 10 to 25, 8 to 18, 6 to 12)
-        // El bumerán repite casi todos los fotogramas: el archivo final pesa casi el doble.
-        val weight = if (loop == LoopMode.BOOMERANG) 2.0 else 1.0
+        val steps = FPS_STEPS.filter { it <= fps }.ifEmpty { listOf(FPS_STEPS.last()) }
+        val plans = steps.flatMapIndexed { i, f ->
+            if (i == 0) listOf(f to 75, f to 60, f to 45) else listOf(f to 40, f to 28)
+        } + (FPS_STEPS.last() to 15)
+        val weight = weight(loop)
+        val job = currentCoroutineContext()[Job]
 
         var pi = 0
         var attempt = 0
         while (pi < plans.size) {
-            val (fps, quality) = plans[pi]
-            val n = max(2, (duration * fps / 1000.0).roundToInt())
+            val (f, quality) = plans[pi]
+            val n = max(2, (duration * f / 1000.0).roundToInt())
             val frameMs = max(MIN_FRAME_MS, (duration / n).toInt())
             val fade = if (loop == LoopMode.CROSSFADE) fadeFrames(n) else 0
             var first: Bitmap? = null
             val frames = ArrayList<ByteArray>(n)
             var total = 0L
             var projected = 0.0
-            for (i in 0 until n) {
-                currentCoroutineContext().ensureActive()
-                render(source.frameAt(startMs + i.toLong() * frameMs), t, canvas)
+            val times = List(n) { i -> startMs + i.toLong() * frameMs }
+            source.framesAt(times, SOURCE_SIDE) { i, bmp ->
+                if (job?.isActive == false) return@framesAt false
+                render(bmp, t, canvas)
                 if (loop == LoopMode.CROSSFADE) {
                     if (i == 0) first = canvas.copy(Bitmap.Config.ARGB_8888, false)
                     val k = i - (n - fade)
@@ -136,9 +181,12 @@ object StickerRenderer {
                 onProgress(attempt, (i + 1f) / n)
                 if (total * weight > MAX_ANIM_BYTES) {
                     projected = total.toDouble() * weight * n / (i + 1)
-                    break
+                    false
+                } else {
+                    true
                 }
             }
+            currentCoroutineContext().ensureActive()
             attempt++
             if (projected > 0) {
                 pi += when {

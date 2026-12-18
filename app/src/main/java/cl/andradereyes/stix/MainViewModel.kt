@@ -20,6 +20,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -67,6 +68,10 @@ data class EditorState(
     val playTimes: List<Long> = emptyList(),
     val playFrameMs: Long = 100L,
     val loadingPlayback: Boolean = false,
+    /** Cuánto lleva preparada la vista previa animada (0..1). */
+    val playProgress: Float = 0f,
+    /** Cuadros por segundo que caben en 500 KB para el tramo actual; null mientras se calcula. */
+    val fps: Int? = null,
     /** Pista de sonido del propio video, si tiene. */
     val videoAudio: File? = null,
     val sound: Sound = Sound(),
@@ -117,6 +122,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     private val sourceLock = Mutex()
     private var previewJob: Job? = null
     private var workJob: Job? = null
+    private var clipJob: Job? = null
+    private var playJob: Job? = null
 
     private fun busy(label: String, progress: Float? = null) =
         _state.update { it.copy(busy = Busy(label, progress)) }
@@ -170,12 +177,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                             source = source,
                             preview = preview,
                             animated = source.durationMs > 0,
-                            endMs = min(source.durationMs, StickerRenderer.MAX_ANIM_MS),
+                            endMs = min(source.durationMs, StickerRenderer.DEFAULT_CLIP_MS),
                             videoAudio = videoAudio,
                         )
                     )
                 }
-                if (source.durationMs > 0) loadFilmstrip(source)
+                if (source.durationMs > 0) {
+                    loadFilmstrip(source)
+                    refreshClip()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -203,26 +213,51 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     fun setAnimated(animated: Boolean) {
         val ed = _state.value.editor ?: return
         updateEditor(ed.source) { it.copy(animated = animated).clampSound() }
-        if (animated) previewAt(ed.startMs)
+        if (animated) {
+            previewAt(ed.startMs)
+            if (ed.playFrames == null) refreshClip()
+        }
     }
 
     fun setLoop(loop: LoopMode) {
         val ed = _state.value.editor ?: return
         val maxLen = StickerRenderer.maxClipMs(loop)
         val end = if (ed.endMs - ed.startMs > maxLen) ed.startMs + maxLen else ed.endMs
-        updateEditor(ed.source) {
-            it.copy(loop = loop, endMs = end, playFrames = null, playTimes = emptyList(), loadingPlayback = false)
-                .clampSound()
-        }
+        updateEditor(ed.source) { it.copy(loop = loop, endMs = end).resetPlayback().clampSound() }
+        refreshClip()
     }
 
     fun setRange(startMs: Long, endMs: Long) {
         val ed = _state.value.editor ?: return
-        updateEditor(ed.source) {
-            it.copy(startMs = startMs, endMs = endMs, playFrames = null, playTimes = emptyList(), loadingPlayback = false)
-                .clampSound()
-        }
+        updateEditor(ed.source) { it.copy(startMs = startMs, endMs = endMs).resetPlayback().clampSound() }
         previewAt(startMs)
+        refreshClip()
+    }
+
+    private fun EditorState.resetPlayback() =
+        copy(playFrames = null, playTimes = emptyList(), loadingPlayback = false, playProgress = 0f, fps = null)
+
+    /**
+     * Cada vez que cambia el tramo: calcula cuántos fps caben y deja lista la vista previa,
+     * sin esperar a que el usuario toque play.
+     */
+    private fun refreshClip() {
+        val ed = _state.value.editor ?: return
+        if (!ed.canAnimate) return
+        clipJob?.cancel()
+        clipJob = viewModelScope.launch {
+            val fps = withContext(Dispatchers.Default) {
+                sourceLock.withLock {
+                    runCatching { StickerRenderer.estimateFps(ed.source, ed.startMs, ed.endMs, ed.loop) }
+                        .onFailure { if (it is CancellationException) throw it }
+                        .getOrDefault(DEFAULT_FPS)
+                }
+            }
+            updateEditor(ed.source) {
+                if (it.startMs == ed.startMs && it.endMs == ed.endMs && it.loop == ed.loop) it.copy(fps = fps) else it
+            }
+            preparePlayback()
+        }
     }
 
     fun previewAt(ms: Long) {
@@ -293,16 +328,28 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     fun preparePlayback() {
         val ed = _state.value.editor ?: return
         if (ed.playFrames != null || ed.loadingPlayback || !ed.canAnimate) return
-        updateEditor(ed.source) { it.copy(loadingPlayback = true) }
+        updateEditor(ed.source) { it.copy(loadingPlayback = true, playProgress = 0f) }
         val start = ed.startMs
         val end = ed.endMs
         val loop = ed.loop
-        viewModelScope.launch {
+        val fps = ed.fps ?: DEFAULT_FPS
+        playJob?.cancel()
+        playJob = viewModelScope.launch {
             val dur = (end - start).coerceAtLeast(100L)
-            val n = (dur / 100L).toInt().coerceIn(2, 50)
+            val n = (dur * fps / 1000L).toInt().coerceIn(2, MAX_PREVIEW_FRAMES)
             val times = List(n) { i -> start + dur * i / n }
             val forward = withContext(Dispatchers.Default) {
-                sourceLock.withLock { times.map { StickerRenderer.thumb(ed.source.frameAt(it), 360) } }
+                val job = coroutineContext[Job]
+                val out = ArrayList<Bitmap>(n)
+                sourceLock.withLock {
+                    ed.source.framesAt(times, PREVIEW_SIDE) { i, b ->
+                        out += StickerRenderer.thumb(b, PREVIEW_SIDE)
+                        if (i % 4 == 3) updateEditor(ed.source) { it.copy(playProgress = (i + 1f) / n) }
+                        job?.isActive != false
+                    }
+                }
+                ensureActive()
+                out
             }
             val (frames, frameTimes) = withContext(Dispatchers.Default) {
                 when (loop) {
@@ -327,7 +374,13 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             updateEditor(ed.source) {
                 if (it.startMs == start && it.endMs == end && it.loop == loop) {
-                    it.copy(playFrames = frames, playTimes = frameTimes, playFrameMs = dur / n, loadingPlayback = false)
+                    it.copy(
+                        playFrames = frames,
+                        playTimes = frameTimes,
+                        playFrameMs = dur / n,
+                        loadingPlayback = false,
+                        playProgress = 1f,
+                    )
                 } else {
                     it.copy(loadingPlayback = false)
                 }
@@ -345,6 +398,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     fun closeEditor() {
         val ed = _state.value.editor ?: return
         previewJob?.cancel()
+        clipJob?.cancel()
+        playJob?.cancel()
         _state.update { it.copy(editor = null) }
         viewModelScope.launch(Dispatchers.Default) { sourceLock.withLock { ed.source.close() } }
     }
@@ -359,7 +414,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 val bytes = withContext(Dispatchers.Default) {
                     sourceLock.withLock {
                         if (animated) {
-                            StickerRenderer.encodeAnimated(ed.source, t, ed.startMs, ed.endMs, ed.loop) { attempt, p ->
+                            StickerRenderer.encodeAnimated(
+                                ed.source, t, ed.startMs, ed.endMs, ed.loop, ed.fps ?: DEFAULT_FPS,
+                            ) { attempt, p ->
                                 busy(
                                     if (attempt == 0) "Creando sticker" else "Ajustando el peso para WhatsApp (${attempt + 1})",
                                     p,
@@ -469,5 +526,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     companion object {
         const val WAVE_BINS = 64
+        private const val DEFAULT_FPS = 12
+        private const val PREVIEW_SIDE = 300
+        private const val MAX_PREVIEW_FRAMES = 240
     }
 }

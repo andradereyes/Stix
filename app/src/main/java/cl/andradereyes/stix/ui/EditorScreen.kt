@@ -3,10 +3,7 @@ package cl.andradereyes.stix.ui
 import android.graphics.Bitmap
 import android.graphics.Paint
 import android.media.MediaPlayer
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -60,7 +57,9 @@ import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
@@ -97,6 +96,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
@@ -349,23 +349,44 @@ fun EditorScreen(
 
                 // Play / pausa para ver (y oír) cómo queda.
                 if (animatedMode || range != null) {
-                    val loadingAlpha by rememberInfiniteTransition(label = "load").animateFloat(
-                        initialValue = 0.4f,
-                        targetValue = 1f,
-                        animationSpec = infiniteRepeatable(tween(500), RepeatMode.Reverse),
-                        label = "a",
+                    // Mientras se prepara la vista previa, un anillo se va llenando alrededor del play.
+                    val preparing = animatedMode && frames == null
+                    val progress by animateFloatAsState(
+                        if (preparing) ed.playProgress else 1f,
+                        tween(250),
+                        label = "ring",
                     )
-                    FilledIconButton(
-                        onClick = { playing = !playing },
-                        modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp).size(48.dp),
+                    Box(
+                        Modifier.align(Alignment.BottomEnd).padding(10.dp).size(54.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (playing) "Pausa" else "Reproducir",
-                            modifier = Modifier.graphicsLayer {
-                                alpha = if (playing && animatedMode && frames == null) loadingAlpha else 1f
+                        if (preparing) {
+                            CircularProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.fillMaxSize(),
+                                strokeWidth = 3.dp,
+                                trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+                                strokeCap = StrokeCap.Round,
+                                gapSize = 0.dp,
+                            )
+                        }
+                        FilledIconButton(
+                            onClick = { playing = !playing },
+                            modifier = Modifier.size(if (preparing) 42.dp else 48.dp),
+                            colors = if (preparing) {
+                                IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = MaterialTheme.colorScheme.primary,
+                                )
+                            } else {
+                                IconButtonDefaults.filledIconButtonColors()
                             },
-                        )
+                        ) {
+                            Icon(
+                                if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (playing) "Pausa" else "Reproducir",
+                            )
+                        }
                     }
                 }
             }
