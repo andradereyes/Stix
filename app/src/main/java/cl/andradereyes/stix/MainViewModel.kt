@@ -13,6 +13,7 @@ import cl.andradereyes.stix.media.AudioClip
 import cl.andradereyes.stix.media.Downloader
 import cl.andradereyes.stix.media.FrameSource
 import cl.andradereyes.stix.media.LoopMode
+import cl.andradereyes.stix.media.Motion
 import cl.andradereyes.stix.media.Sources
 import cl.andradereyes.stix.media.StickerRenderer
 import cl.andradereyes.stix.media.Transform
@@ -20,6 +21,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -70,8 +72,14 @@ data class EditorState(
     val loadingPlayback: Boolean = false,
     /** Cuánto lleva preparada la vista previa animada (0..1). */
     val playProgress: Float = 0f,
-    /** Cuadros por segundo que caben en 500 KB para el tramo actual; null mientras se calcula. */
-    val fps: Int? = null,
+    /** Cuánto cabe en 500 KB para este tramo; null mientras se mide. */
+    val plan: StickerRenderer.ClipPlan? = null,
+    /** Modo elegido a mano; null = automático. */
+    val chosenMotion: Motion? = null,
+    /** Posición y zoom actuales del lienzo (para crear el sticker real en segundo plano). */
+    val transform: Transform = Transform(),
+    /** Sticker real ya creado para el estado actual, si está listo. */
+    val real: RealSticker? = null,
     /** Pista de sonido del propio video, si tiene. */
     val videoAudio: File? = null,
     val sound: Sound = Sound(),
@@ -79,8 +87,44 @@ data class EditorState(
     val canAnimate get() = source.durationMs > 0
     val animatedMode get() = animated && canAnimate
 
+    /** Tramo máximo (ms) de cada modo según lo que cabe. */
+    fun maxMsFor(m: Motion): Long {
+        val p = plan ?: return StickerRenderer.maxClipMs(loop)
+        return if (m.fps == null) p.maxMsAt(FPS_FLOOR) else p.maxMsAt(m.fps)
+    }
+
+    /** El modo que elige la app: el más fluido en que cabe todo el tramo. */
+    val autoMotion: Motion
+        get() {
+            val len = endMs - startMs
+            return when {
+                plan == null -> Motion.BALANCED
+                len <= maxMsFor(Motion.FLUID) -> Motion.FLUID
+                len <= maxMsFor(Motion.BALANCED) -> Motion.BALANCED
+                else -> Motion.LONG
+            }
+        }
+
+    val motion get() = chosenMotion ?: autoMotion
+
+    /** Fin real del tramo: si el modo elegido no alcanza para todo, se acorta. */
+    val clipEndMs get() = min(endMs, startMs + maxMsFor(motion))
+
+    /** Cuadros por segundo del sticker. */
+    val fps: Int
+        get() = motion.fps ?: (plan?.fpsFor(clipEndMs - startMs) ?: DEFAULT_FPS)
+
+    /** Lo que tiene que coincidir para reutilizar el sticker real ya creado. */
+    val realKey get() = RealKey(startMs, clipEndMs, loop, fps, transform)
+    val realReady get() = real != null && real.key == realKey
+
     /** Largo del sticker animado ya con el efecto de bucle. */
-    val finalLenMs get() = (endMs - startMs) * (if (loop == LoopMode.BOOMERANG) 2 else 1)
+    val finalLenMs get() = (clipEndMs - startMs) * (if (loop == LoopMode.BOOMERANG) 2 else 1)
+
+    companion object {
+        const val DEFAULT_FPS = 12
+        private const val FPS_FLOOR = 6
+    }
 
     /** Cuánto dura el sonido como máximo: lo que dura la animación, o 10 s en un sticker fijo. */
     val soundWindowMs get() = if (animatedMode) min(finalLenMs, AudioClip.MAX_MS) else AudioClip.MAX_MS
@@ -91,12 +135,17 @@ data class EditorState(
             SoundMode.NONE -> null
             SoundMode.VIDEO -> {
                 val start = if (animatedMode) startMs else previewMs
-                val len = if (animatedMode) endMs - startMs else soundWindowMs
+                val len = if (animatedMode) clipEndMs - startMs else soundWindowMs
                 start to min(len, sound.durationMs - start).coerceAtLeast(0)
             }
             SoundMode.FILE -> sound.offsetMs to min(soundWindowMs, sound.durationMs - sound.offsetMs).coerceAtLeast(0)
         }
 }
+
+data class RealKey(val startMs: Long, val endMs: Long, val loop: LoopMode, val fps: Int, val transform: Transform)
+
+/** Sticker animado ya creado en segundo plano: si nada cambió, «Listo» lo guarda al tiro. */
+class RealSticker(val key: RealKey, val bytes: ByteArray)
 
 /** Sticker recién guardado: se muestra para ponerle nombre al pack. */
 data class Saved(val pack: Pack, val sticker: String)
@@ -124,6 +173,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     private var workJob: Job? = null
     private var clipJob: Job? = null
     private var playJob: Job? = null
+    private var realJob: Job? = null
 
     private fun busy(label: String, progress: Float? = null) =
         _state.update { it.copy(busy = Busy(label, progress)) }
@@ -221,6 +271,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun setLoop(loop: LoopMode) {
         val ed = _state.value.editor ?: return
+        realJob?.cancel()
         val maxLen = StickerRenderer.maxClipMs(loop)
         val end = if (ed.endMs - ed.startMs > maxLen) ed.startMs + maxLen else ed.endMs
         updateEditor(ed.source) { it.copy(loop = loop, endMs = end).resetPlayback().clampSound() }
@@ -229,16 +280,35 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun setRange(startMs: Long, endMs: Long) {
         val ed = _state.value.editor ?: return
+        realJob?.cancel()
         updateEditor(ed.source) { it.copy(startMs = startMs, endMs = endMs).resetPlayback().clampSound() }
         previewAt(startMs)
         refreshClip()
     }
 
+    /** Elegir un modo a mano; tocar el que ya estaba elegido vuelve a automático. */
+    fun setMotion(m: Motion) {
+        val ed = _state.value.editor ?: return
+        realJob?.cancel()
+        val chosen = if (ed.chosenMotion == m) null else m
+        updateEditor(ed.source) { it.copy(chosenMotion = chosen).resetPlayback().clampSound() }
+        preparePlayback()
+    }
+
+    /** El lienzo cambió de posición o zoom: el sticker real hay que rehacerlo. */
+    fun setTransform(t: Transform) {
+        val ed = _state.value.editor ?: return
+        if (ed.transform == t) return
+        realJob?.cancel()
+        updateEditor(ed.source) { it.copy(transform = t) }
+        scheduleReal()
+    }
+
     private fun EditorState.resetPlayback() =
-        copy(playFrames = null, playTimes = emptyList(), loadingPlayback = false, playProgress = 0f, fps = null)
+        copy(playFrames = null, playTimes = emptyList(), loadingPlayback = false, playProgress = 0f)
 
     /**
-     * Cada vez que cambia el tramo: calcula cuántos fps caben y deja lista la vista previa,
+     * Cada vez que cambia el tramo: mide cuánto cabe en 500 KB y deja lista la vista previa,
      * sin esperar a que el usuario toque play.
      */
     private fun refreshClip() {
@@ -246,28 +316,58 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (!ed.canAnimate) return
         clipJob?.cancel()
         clipJob = viewModelScope.launch {
-            val fps = withContext(Dispatchers.Default) {
+            val plan = withContext(Dispatchers.Default) {
                 sourceLock.withLock {
-                    runCatching { StickerRenderer.estimateFps(ed.source, ed.startMs, ed.endMs, ed.loop) }
+                    runCatching { StickerRenderer.analyze(ed.source, ed.startMs, ed.endMs, ed.loop) }
                         .onFailure { if (it is CancellationException) throw it }
-                        .getOrDefault(DEFAULT_FPS)
+                        .getOrNull()
                 }
             }
             updateEditor(ed.source) {
-                if (it.startMs == ed.startMs && it.endMs == ed.endMs && it.loop == ed.loop) it.copy(fps = fps) else it
+                if (plan != null && it.startMs == ed.startMs && it.endMs == ed.endMs && it.loop == ed.loop) {
+                    it.copy(plan = plan).resetPlayback()
+                } else {
+                    it
+                }
             }
             preparePlayback()
         }
     }
 
+    /**
+     * Crea el sticker real en segundo plano cuando el usuario deja de tocar cosas.
+     * Si sigue igual al apretar «Listo», se guarda sin esperar.
+     */
+    private fun scheduleReal() {
+        realJob?.cancel()
+        val ed = _state.value.editor ?: return
+        if (!ed.animatedMode || ed.plan == null || ed.realReady) return
+        realJob = viewModelScope.launch {
+            delay(REAL_DELAY_MS)
+            val e = _state.value.editor ?: return@launch
+            if (e.source !== ed.source || e.playFrames == null) return@launch
+            val key = e.realKey
+            val bytes = withContext(Dispatchers.Default) {
+                sourceLock.withLock {
+                    runCatching {
+                        StickerRenderer.encodeAnimated(e.source, key.transform, key.startMs, key.endMs, key.loop, key.fps) { _, _ -> }
+                    }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+                }
+            } ?: return@launch
+            updateEditor(e.source) { it.copy(real = RealSticker(key, bytes)) }
+        }
+    }
+
     fun previewAt(ms: Long) {
         val ed = _state.value.editor ?: return
+        realJob?.cancel()
         previewJob?.cancel()
         previewJob = viewModelScope.launch {
             val bmp = withContext(Dispatchers.Default) {
                 sourceLock.withLock { ed.source.frameAt(ms).copy(Bitmap.Config.ARGB_8888, false) }
             }
             updateEditor(ed.source) { it.copy(preview = bmp, previewMs = ms) }
+            scheduleReal()
         }
     }
 
@@ -330,9 +430,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (ed.playFrames != null || ed.loadingPlayback || !ed.canAnimate) return
         updateEditor(ed.source) { it.copy(loadingPlayback = true, playProgress = 0f) }
         val start = ed.startMs
-        val end = ed.endMs
+        val end = ed.clipEndMs
         val loop = ed.loop
-        val fps = ed.fps ?: DEFAULT_FPS
+        val fps = ed.fps
         playJob?.cancel()
         playJob = viewModelScope.launch {
             val dur = (end - start).coerceAtLeast(100L)
@@ -373,7 +473,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
             }
             updateEditor(ed.source) {
-                if (it.startMs == start && it.endMs == end && it.loop == loop) {
+                if (it.startMs == start && it.clipEndMs == end && it.loop == loop && it.fps == fps) {
                     it.copy(
                         playFrames = frames,
                         playTimes = frameTimes,
@@ -385,6 +485,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     it.copy(loadingPlayback = false)
                 }
             }
+            val now = _state.value.editor
+            if (now != null && now.playFrames == null && now.source === ed.source) preparePlayback() else scheduleReal()
         }
     }
 
@@ -400,6 +502,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         previewJob?.cancel()
         clipJob?.cancel()
         playJob?.cancel()
+        realJob?.cancel()
         _state.update { it.copy(editor = null) }
         viewModelScope.launch(Dispatchers.Default) { sourceLock.withLock { ed.source.close() } }
     }
@@ -413,9 +516,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             try {
                 val bytes = withContext(Dispatchers.Default) {
                     sourceLock.withLock {
-                        if (animated) {
+                        val real = ed.real
+                        if (animated && real != null && real.key == ed.realKey.copy(transform = t)) {
+                            real.bytes
+                        } else if (animated) {
                             StickerRenderer.encodeAnimated(
-                                ed.source, t, ed.startMs, ed.endMs, ed.loop, ed.fps ?: DEFAULT_FPS,
+                                ed.source, t, ed.startMs, ed.clipEndMs, ed.loop, ed.fps,
                             ) { attempt, p ->
                                 busy(
                                     if (attempt == 0) "Creando sticker" else "Ajustando el peso para WhatsApp (${attempt + 1})",
@@ -526,7 +632,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     companion object {
         const val WAVE_BINS = 64
-        private const val DEFAULT_FPS = 12
+        private const val REAL_DELAY_MS = 800L
         private const val PREVIEW_SIDE = 300
         private const val MAX_PREVIEW_FRAMES = 240
     }

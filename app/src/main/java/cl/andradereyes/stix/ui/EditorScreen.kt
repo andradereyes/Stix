@@ -1,7 +1,9 @@
 package cl.andradereyes.stix.ui
 
 import android.graphics.Bitmap
+import android.graphics.ImageDecoder
 import android.graphics.Paint
+import android.graphics.drawable.AnimatedImageDrawable
 import android.media.MediaPlayer
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -29,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -45,8 +48,11 @@ import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Animation
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.Flip
@@ -56,7 +62,10 @@ import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.Waves
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButtonDefaults
@@ -82,6 +91,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -98,6 +109,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
@@ -112,10 +124,14 @@ import androidx.compose.ui.unit.dp
 import cl.andradereyes.stix.EditorState
 import cl.andradereyes.stix.SoundMode
 import cl.andradereyes.stix.media.LoopMode
+import cl.andradereyes.stix.media.Motion
 import cl.andradereyes.stix.media.StickerRenderer
 import cl.andradereyes.stix.media.Transform
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.ByteBuffer
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
@@ -130,6 +146,8 @@ fun EditorScreen(
     onFrame: (Long) -> Unit,
     onPreparePlay: () -> Unit,
     onLoop: (LoopMode) -> Unit,
+    onMotion: (Motion) -> Unit,
+    onTransform: (Transform) -> Unit,
     onSoundOff: () -> Unit,
     onSoundVideo: () -> Unit,
     onPickSound: () -> Unit,
@@ -156,11 +174,13 @@ fun EditorScreen(
         index = history.size - 1
         shown = t
         raw = t
+        onTransform(t)
     }
     fun jump(to: Int) {
         index = to
         shown = history[to]
         raw = history[to]
+        onTransform(history[to])
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
 
@@ -217,6 +237,21 @@ fun EditorScreen(
     val playheadMs: Long? = if (playing && frames != null && animatedMode) ed.playTimes.getOrNull(frame % frames.size) else null
     if (!animatedMode && range == null && playing) playing = false
     val bitmap: Bitmap = if (playing && frames != null && animatedMode) frames[frame % frames.size] else ed.preview
+
+    // Si el sticker real ya está hecho, al reproducir se ve ese, tal cual quedará en WhatsApp.
+    val realBytes = if (animatedMode && ed.realReady) ed.real?.bytes else null
+    val realDrawable = rememberAnimated(realBytes)
+    val showReal = playing && realDrawable != null
+    var tick by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(showReal, realDrawable) {
+        if (!showReal || realDrawable == null) return@LaunchedEffect
+        realDrawable.start()
+        try {
+            while (true) withFrameMillis { tick = it }
+        } finally {
+            realDrawable.stop()
+        }
+    }
 
     val topBar: @Composable () -> Unit = {
         Row(
@@ -313,8 +348,13 @@ fun EditorScreen(
                             }
                         }
                 ) {
-                    val m = StickerRenderer.matrix(bitmap.width, bitmap.height, shown, size.width)
-                    drawIntoCanvas { it.nativeCanvas.drawBitmap(bitmap, m, paint) }
+                    if (showReal && realDrawable != null && tick > 0L) {
+                        realDrawable.setBounds(0, 0, size.width.toInt(), size.height.toInt())
+                        drawIntoCanvas { realDrawable.draw(it.nativeCanvas) }
+                    } else {
+                        val m = StickerRenderer.matrix(bitmap.width, bitmap.height, shown, size.width)
+                        drawIntoCanvas { it.nativeCanvas.drawBitmap(bitmap, m, paint) }
+                    }
 
                     // Guías del imán.
                     snap?.let { s ->
@@ -326,6 +366,24 @@ fun EditorScreen(
                         s.hGuides.forEach { y ->
                             val py = (y * size.height).coerceIn(stroke, size.height - stroke)
                             drawLine(guideColor, Offset(0f, py), Offset(size.width, py), stroke)
+                        }
+                    }
+                }
+
+                if (realBytes != null && snap == null) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.tertiary,
+                        contentColor = MaterialTheme.colorScheme.onTertiary,
+                        modifier = Modifier.align(Alignment.TopStart).padding(12.dp),
+                    ) {
+                        Row(
+                            Modifier.padding(start = 8.dp, end = 10.dp, top = 3.dp, bottom = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Rounded.Verified, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Real", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -439,10 +497,18 @@ fun EditorScreen(
                     var range2 by remember(ed.source, ed.loop) {
                         mutableStateOf(ed.startMs / 1000f..ed.endMs / 1000f)
                     }
+                    val clip = range2.endInclusive - range2.start
+                    MotionRow(ed, (clip * 1000).toLong(), onMotion = {
+                        playing = false
+                        onMotion(it)
+                    })
+                    val limit = ed.maxMsFor(ed.motion) / 1000f
+                    val cutFrom = min(range2.endInclusive, range2.start + limit)
                     Filmstrip(
                         ed.filmstrip,
                         start = range2.start / totalS,
                         end = range2.endInclusive / totalS,
+                        cutFrom = cutFrom / totalS,
                         marker = playheadMs?.let { it / 1000f / totalS },
                     )
                     if (ed.sound.mode == SoundMode.VIDEO) {
@@ -461,12 +527,12 @@ fun EditorScreen(
                         },
                         valueRange = 0f..totalS,
                     )
-                    val clip = range2.endInclusive - range2.start
-                    val finalLen = if (ed.loop == LoopMode.BOOMERANG) clip * 2 else clip
+                    val loopFactor = if (ed.loop == LoopMode.BOOMERANG) 2 else 1
                     TimeLabels(
                         left = playheadMs?.let { "▶ ${fmt(it / 1000f)}" }
                             ?: "${fmt(range2.start)} – ${fmt(range2.endInclusive)}",
-                        right = "${fmt(finalLen)} / ${fmt(StickerRenderer.MAX_ANIM_MS / 1000f)}",
+                        right = "${fmt(min(clip, limit) * loopFactor)} / ${fmt(limit * loopFactor)}",
+                        rightColor = if (clip > limit + 0.05f) MaterialTheme.colorScheme.secondary else null,
                     )
                 } else {
                     var pos by remember(ed.source) { mutableFloatStateOf(ed.previewMs / 1000f) }
@@ -681,8 +747,16 @@ private fun Tool(icon: ImageVector, label: String, enabled: Boolean = true, onCl
 
 /** Miniaturas del video; oscurece lo que queda fuera del tramo elegido o marca el fotograma. */
 @Composable
-private fun Filmstrip(thumbs: List<Bitmap>, start: Float = 0f, end: Float = 1f, marker: Float? = null) {
+private fun Filmstrip(
+    thumbs: List<Bitmap>,
+    start: Float = 0f,
+    end: Float = 1f,
+    cutFrom: Float = end,
+    marker: Float? = null,
+) {
     val accent = MaterialTheme.colorScheme.primary
+    val cutColor = MaterialTheme.colorScheme.error
+    val cut = end - cutFrom > 0.004f
     Box(
         Modifier
             .fillMaxWidth()
@@ -694,6 +768,26 @@ private fun Filmstrip(thumbs: List<Bitmap>, start: Float = 0f, end: Float = 1f, 
                 val dim = Color.Black.copy(alpha = 0.55f)
                 drawRect(dim, Offset.Zero, Size(size.width * start, size.height))
                 drawRect(dim, Offset(size.width * end, 0f), Size(size.width * (1f - end), size.height))
+                if (cut) {
+                    // Lo que el modo elegido deja fuera: rayado.
+                    val left = size.width * cutFrom
+                    val right = size.width * end
+                    drawRect(Color.Black.copy(alpha = 0.35f), Offset(left, 0f), Size(right - left, size.height))
+                    clipRect(left, 0f, right, size.height) {
+                        val step = 9.dp.toPx()
+                        var x = left - size.height
+                        while (x < right) {
+                            drawLine(
+                                cutColor.copy(alpha = 0.75f),
+                                Offset(x, size.height),
+                                Offset(x + size.height, 0f),
+                                2.dp.toPx(),
+                            )
+                            x += step
+                        }
+                    }
+                    drawLine(cutColor, Offset(left, 0f), Offset(left, size.height), 2.dp.toPx())
+                }
                 if (marker != null) {
                     val x = (size.width * marker).coerceIn(2.dp.toPx(), size.width - 2.dp.toPx())
                     drawLine(Color.White, Offset(x, 0f), Offset(x, size.height), 5.dp.toPx())
@@ -713,6 +807,15 @@ private fun Filmstrip(thumbs: List<Bitmap>, start: Float = 0f, end: Float = 1f, 
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                     )
                 }
+            }
+        }
+        if (cut) {
+            Row(Modifier.fillMaxSize()) {
+                if (cutFrom > 0f) Spacer(Modifier.weight(cutFrom))
+                Box(Modifier.weight(end - cutFrom).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.ContentCut, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+                if (end < 1f) Spacer(Modifier.weight(1f - end))
             }
         }
     }
@@ -773,12 +876,121 @@ private fun Wave(
 }
 
 @Composable
-private fun TimeLabels(left: String, right: String) {
+private fun TimeLabels(left: String, right: String, rightColor: Color? = null) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
         Text(left, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.weight(1f))
-        Text(right, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+        Text(
+            right,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = rightColor ?: Color.Unspecified,
+        )
     }
+}
+
+/** Largo, equilibrado o fluido: la chispa marca el que eligió la app, el azul el que elegiste tú. */
+@Composable
+private fun MotionRow(ed: EditorState, lenMs: Long, onMotion: (Motion) -> Unit) {
+    val c = MaterialTheme.colorScheme
+    val measured = ed.plan != null
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp).padding(top = 4.dp, bottom = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Motion.entries.forEach { m ->
+            val manual = ed.chosenMotion == m
+            val auto = measured && ed.chosenMotion == null && ed.autoMotion == m
+            val maxMs = ed.maxMsFor(m)
+            val cuts = measured && maxMs < lenMs - 50
+            val accent = when {
+                manual -> c.primary
+                auto -> c.tertiary
+                else -> null
+            }
+            val shape = RoundedCornerShape(14.dp)
+            Box(Modifier.weight(1f)) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .clip(shape)
+                        .background(accent?.copy(alpha = 0.14f) ?: c.surfaceContainerHigh)
+                        .then(if (accent != null) Modifier.border(1.5.dp, accent, shape) else Modifier)
+                        .clickable(enabled = measured) { onMotion(m) }
+                        .alpha(if (measured) 1f else 0.45f),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        motionIcon(m),
+                        contentDescription = motionName(m),
+                        tint = accent ?: c.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    if (measured) {
+                        Spacer(Modifier.width(6.dp))
+                        if (cuts && accent == null) {
+                            Icon(
+                                Icons.Rounded.ContentCut,
+                                contentDescription = null,
+                                tint = c.error,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        } else {
+                            Text(
+                                fmt(maxMs / 1000f),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (accent != null) c.onSurface else c.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                if (auto) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 4.dp, y = (-6).dp)
+                            .size(17.dp)
+                            .clip(CircleShape)
+                            .background(c.tertiary),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = "Automático", tint = c.onTertiary, modifier = Modifier.size(11.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun motionIcon(m: Motion) = when (m) {
+    Motion.LONG -> Icons.Rounded.Schedule
+    Motion.BALANCED -> Icons.Rounded.Waves
+    Motion.FLUID -> Icons.Rounded.Animation
+}
+
+private fun motionName(m: Motion) = when (m) {
+    Motion.LONG -> "Largo"
+    Motion.BALANCED -> "Equilibrado"
+    Motion.FLUID -> "Fluido"
+}
+
+/** Decodifica el sticker real (WebP animado) para mostrarlo en el lienzo. */
+@Composable
+private fun rememberAnimated(bytes: ByteArray?): AnimatedImageDrawable? {
+    var drawable by remember(bytes) { mutableStateOf<AnimatedImageDrawable?>(null) }
+    LaunchedEffect(bytes) {
+        drawable = bytes?.let { b ->
+            withContext(Dispatchers.Default) {
+                runCatching {
+                    ImageDecoder.decodeDrawable(ImageDecoder.createSource(ByteBuffer.wrap(b))) as? AnimatedImageDrawable
+                }.getOrNull()
+            }
+        }
+    }
+    return drawable
 }
 
 private fun fmt(seconds: Float) = String.format(Locale.ROOT, "%.1f s", seconds)

@@ -100,6 +100,8 @@ fun StixApp(vm: MainViewModel) {
                         onFrame = vm::previewAt,
                         onPreparePlay = vm::preparePlayback,
                         onLoop = vm::setLoop,
+                        onMotion = vm::setMotion,
+                        onTransform = vm::setTransform,
                         onSoundOff = vm::soundOff,
                         onSoundVideo = vm::soundFromVideo,
                         onPickSound = { audioPicker.launch("audio/*") },

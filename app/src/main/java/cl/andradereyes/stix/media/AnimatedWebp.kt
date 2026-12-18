@@ -31,7 +31,16 @@ object AnimatedWebp {
         return out
     }
 
-    fun assemble(frames: List<ByteArray>, width: Int, height: Int, frameMs: Int): ByteArray {
+    /**
+     * Un cuadro de la animación: una imagen WebP que se pinta en (x, y) del lienzo y dura [durationMs].
+     * Si no cubre el lienzo entero, lo de afuera se queda como estaba en el cuadro anterior.
+     */
+    class Frame(val webp: ByteArray, val x: Int, val y: Int, val w: Int, val h: Int, var durationMs: Int)
+
+    fun assemble(frames: List<ByteArray>, width: Int, height: Int, frameMs: Int): ByteArray =
+        assemble(frames.map { Frame(it, 0, 0, width, height, frameMs) }, width, height)
+
+    fun assemble(frames: List<Frame>, width: Int, height: Int): ByteArray {
         val body = ByteArrayOutputStream()
 
         val vp8x = ByteArray(10)
@@ -44,13 +53,16 @@ object AnimatedWebp {
 
         for (frame in frames) {
             val payload = ByteArrayOutputStream()
+            require(frame.x % 2 == 0 && frame.y % 2 == 0) { "La posición de un cuadro debe ser par" }
             val header = ByteArray(16)
-            put24(header, 6, width - 1)
-            put24(header, 9, height - 1)
-            put24(header, 12, frameMs)
-            header[15] = 0x02 // sin mezcla: cada fotograma reemplaza al anterior
+            put24(header, 0, frame.x / 2)
+            put24(header, 3, frame.y / 2)
+            put24(header, 6, frame.w - 1)
+            put24(header, 9, frame.h - 1)
+            put24(header, 12, frame.durationMs)
+            header[15] = 0x02 // sin mezcla: el cuadro reemplaza lo que había en su rectángulo
             payload.write(header)
-            parseChunks(frame)
+            parseChunks(frame.webp)
                 .filter { it.fourcc == "ALPH" || it.fourcc == "VP8 " || it.fourcc == "VP8L" }
                 .forEach { writeChunk(payload, it.fourcc, it.data) }
             writeChunk(body, "ANMF", payload.toByteArray())

@@ -9,6 +9,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.ByteArrayOutputStream
+import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -35,6 +37,14 @@ enum class LoopMode {
 
     /** El final se funde con el inicio, así el bucle no tiene corte. */
     CROSSFADE,
+}
+
+/** Cómo se reparte el espacio de 500 KB: más largo o más fluido. */
+enum class Motion(val fps: Int?) {
+    /** Todo el tramo, con los cuadros por segundo que alcancen. */
+    LONG(null),
+    BALANCED(15),
+    FLUID(24),
 }
 
 object StickerRenderer {
@@ -103,39 +113,126 @@ object StickerRenderer {
     /** El bumerán repite casi todos los fotogramas: el archivo final pesa casi el doble. */
     private fun weight(loop: LoopMode) = if (loop == LoopMode.BOOMERANG) 2.0 else 1.0
 
+    /** Lo que cabe en 500 KB: el espacio se reparte entre duración y cuadros por segundo. */
+    data class ClipPlan(val perFrameBytes: Double, val loop: LoopMode) {
+        private val frames get() = MAX_ANIM_BYTES * 0.9 / weight(loop) / perFrameBytes
+
+        /** Tramo más largo (ms) que cabe a [fps] cuadros por segundo. */
+        fun maxMsAt(fps: Int): Long = min(maxClipMs(loop), (frames / fps * 1000).toLong()).coerceAtLeast(500L)
+
+        /** Los cuadros por segundo que caben en un tramo de [ms]. */
+        fun fpsFor(ms: Long): Int {
+            val fps = frames / (ms.coerceAtLeast(200L) / 1000.0)
+            return FPS_STEPS.firstOrNull { it <= fps } ?: FPS_STEPS.last()
+        }
+    }
+
     /**
-     * Cuántos cuadros por segundo caben en 500 KB para este tramo: comprime unos pocos cuadros de
-     * muestra y calcula. Es una estimación; al crear el sticker se baja más si no cabe.
+     * Mide cuánto pesa en promedio un cuadro de este tramo: arma unos pocos cuadros seguidos
+     * del medio del tramo de la misma forma que el sticker final. Es una estimación;
+     * al crear el sticker se mide el peso real.
      */
-    suspend fun estimateFps(source: FrameSource, startMs: Long, endMs: Long, loop: LoopMode): Int {
+    suspend fun analyze(source: FrameSource, startMs: Long, endMs: Long, loop: LoopMode): ClipPlan {
         val duration = (endMs - startMs).coerceIn(200L, maxClipMs(loop))
         val fill = Transform(scale = max(source.width, source.height).toFloat() / max(1, min(source.width, source.height)))
+        val n = 8
+        val step = 1000L / 15
+        val first = (startMs + duration / 2 - n * step / 2).coerceAtLeast(startMs)
+        val times = List(n) { i -> min(first + i * step, startMs + duration - 1) }
+        val packer = FramePacker(diff = loop != LoopMode.BOOMERANG, quality = ESTIMATE_QUALITY, frameMs = step.toInt())
         val canvas = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
-        val samples = 5
-        val times = List(samples) { i -> startMs + duration * (2 * i + 1) / (2 * samples) }
-        var bytes = 0L
-        var count = 0
         val job = currentCoroutineContext()[Job]
         source.framesAt(times, SOURCE_SIDE) { _, bmp ->
             render(bmp, fill, canvas)
-            bytes += compress(canvas, ESTIMATE_QUALITY).size
-            count++
+            packer.add(canvas)
             job?.isActive != false
         }
         currentCoroutineContext().ensureActive()
-        if (count == 0) return FPS_STEPS.last()
-        val perFrame = bytes.toDouble() / count
-        val fits = MAX_ANIM_BYTES * 0.9 / weight(loop) / perFrame
-        val fps = fits / (duration / 1000.0)
-        return FPS_STEPS.firstOrNull { it <= fps } ?: FPS_STEPS.last()
+        val count = max(1, packer.count)
+        return ClipPlan(max(1.0, packer.total.toDouble() / count), loop)
     }
 
     private const val ESTIMATE_QUALITY = 60
+    private const val MIN_QUALITY = 35
+
+    /**
+     * Arma los cuadros de una animación. Con [diff], cada cuadro guarda solo el rectángulo que
+     * cambió respecto de lo que ya se ve, y los cuadros iguales al anterior alargan su duración
+     * en vez de repetirse.
+     */
+    private class FramePacker(val diff: Boolean, val quality: Int, val frameMs: Int) {
+        val frames = ArrayList<AnimatedWebp.Frame>()
+        var total = 0L
+        var count = 0
+        private val shown = IntArray(SIZE * SIZE)
+        private val cur = IntArray(SIZE * SIZE)
+
+        fun add(canvas: Bitmap) {
+            count++
+            canvas.getPixels(cur, 0, SIZE, 0, 0, SIZE, SIZE)
+            if (!diff || frames.isEmpty()) {
+                full(canvas)
+                return
+            }
+            var x0 = SIZE
+            var y0 = SIZE
+            var x1 = -1
+            var y1 = -1
+            for (y in 0 until SIZE) {
+                val row = y * SIZE
+                for (x in 0 until SIZE) {
+                    if (changed(shown[row + x], cur[row + x])) {
+                        if (x < x0) x0 = x
+                        if (x > x1) x1 = x
+                        if (y < y0) y0 = y
+                        if (y > y1) y1 = y
+                    }
+                }
+            }
+            if (x1 < 0) {
+                frames.last().durationMs += frameMs
+                return
+            }
+            x0 -= x0 and 1
+            y0 -= y0 and 1
+            val w = x1 - x0 + 1
+            val h = y1 - y0 + 1
+            if (w * h > SIZE * SIZE * 0.6) {
+                full(canvas)
+                return
+            }
+            val part = Bitmap.createBitmap(canvas, x0, y0, w, h)
+            val bytes = compress(part, quality)
+            part.recycle()
+            for (y in y0..y1) System.arraycopy(cur, y * SIZE + x0, shown, y * SIZE + x0, w)
+            frames += AnimatedWebp.Frame(bytes, x0, y0, w, h, frameMs)
+            total += bytes.size
+        }
+
+        private fun full(canvas: Bitmap) {
+            val bytes = compress(canvas, quality)
+            System.arraycopy(cur, 0, shown, 0, cur.size)
+            frames += AnimatedWebp.Frame(bytes, 0, 0, SIZE, SIZE, frameMs)
+            total += bytes.size
+        }
+
+        /** Cambio visible: no cuenta el ruido leve de la compresión del video. */
+        private fun changed(a: Int, b: Int): Boolean {
+            if (a == b) return false
+            val da = abs((a ushr 24) - (b ushr 24))
+            if (da > 8) return true
+            val d = abs(((a shr 16) and 0xFF) - ((b shr 16) and 0xFF)) +
+                abs(((a shr 8) and 0xFF) - ((b shr 8) and 0xFF)) +
+                abs((a and 0xFF) - (b and 0xFF))
+            return d > 36
+        }
+    }
 
     /**
      * WhatsApp pide WebP animado de 512x512, máximo 500 KB y 10 s.
-     * Parte en [fps] y baja calidad y luego fps hasta que quepa. Si un intento se pasa por mucho,
-     * salta varios niveles. onProgress recibe (número de intento, avance 0..1).
+     * Parte en [fps] con buena calidad y, según cuánto se pase, calcula la calidad que debería
+     * caber; si tendría que bajar demasiado, baja los cuadros por segundo.
+     * onProgress recibe (número de intento, avance 0..1).
      */
     suspend fun encodeAnimated(
         source: FrameSource,
@@ -148,23 +245,17 @@ object StickerRenderer {
     ): ByteArray {
         val duration = (endMs - startMs).coerceIn(200L, maxClipMs(loop))
         val canvas = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
-        val steps = FPS_STEPS.filter { it <= fps }.ifEmpty { listOf(FPS_STEPS.last()) }
-        val plans = steps.flatMapIndexed { i, f ->
-            if (i == 0) listOf(f to 75, f to 60, f to 45) else listOf(f to 40, f to 28)
-        } + (FPS_STEPS.last() to 15)
         val weight = weight(loop)
         val job = currentCoroutineContext()[Job]
+        var f = FPS_STEPS.firstOrNull { it <= fps } ?: FPS_STEPS.last()
+        var q = 80
 
-        var pi = 0
-        var attempt = 0
-        while (pi < plans.size) {
-            val (f, quality) = plans[pi]
+        for (attempt in 0 until 8) {
             val n = max(2, (duration * f / 1000.0).roundToInt())
             val frameMs = max(MIN_FRAME_MS, (duration / n).toInt())
             val fade = if (loop == LoopMode.CROSSFADE) fadeFrames(n) else 0
             var first: Bitmap? = null
-            val frames = ArrayList<ByteArray>(n)
-            var total = 0L
+            val packer = FramePacker(diff = loop != LoopMode.BOOMERANG, quality = q, frameMs = frameMs)
             var projected = 0.0
             val times = List(n) { i -> startMs + i.toLong() * frameMs }
             source.framesAt(times, SOURCE_SIDE) { i, bmp ->
@@ -175,35 +266,37 @@ object StickerRenderer {
                     val k = i - (n - fade)
                     if (k >= 0) first?.let { blendInto(canvas, it, (k + 1f) / (fade + 1f)) }
                 }
-                val bytes = compress(canvas, quality)
-                frames += bytes
-                total += bytes.size
+                packer.add(canvas)
                 onProgress(attempt, (i + 1f) / n)
-                if (total * weight > MAX_ANIM_BYTES) {
-                    projected = total.toDouble() * weight * n / (i + 1)
+                if (packer.total * weight > MAX_ANIM_BYTES) {
+                    projected = packer.total.toDouble() * weight * n / (i + 1)
                     false
                 } else {
                     true
                 }
             }
             currentCoroutineContext().ensureActive()
-            attempt++
-            if (projected > 0) {
-                pi += when {
-                    projected > 3.0 * MAX_ANIM_BYTES -> 3
-                    projected > 1.7 * MAX_ANIM_BYTES -> 2
-                    else -> 1
+
+            if (projected == 0.0) {
+                val frames = packer.frames
+                val sequence = if (loop == LoopMode.BOOMERANG && frames.size > 2) {
+                    frames + frames.subList(1, frames.size - 1).asReversed()
+                } else {
+                    frames
                 }
-                continue
+                val out = AnimatedWebp.assemble(sequence, SIZE, SIZE)
+                if (out.size <= MAX_ANIM_BYTES) return out
+                projected = out.size.toDouble()
             }
-            val sequence = if (loop == LoopMode.BOOMERANG && frames.size > 2) {
-                frames + frames.subList(1, frames.size - 1).asReversed()
+
+            // El peso de WebP baja más o menos parejo con el logaritmo de la calidad pedida.
+            val next = q - (24 * ln(projected / (MAX_ANIM_BYTES * 0.95))).roundToInt() - 2
+            if (next >= MIN_QUALITY || f == FPS_STEPS.last()) {
+                q = next.coerceIn(10, q - 1)
             } else {
-                frames
+                f = FPS_STEPS.firstOrNull { it < f } ?: FPS_STEPS.last()
+                q = max(next + 15, MIN_QUALITY + 10).coerceAtMost(75)
             }
-            val out = AnimatedWebp.assemble(sequence, SIZE, SIZE, frameMs)
-            if (out.size <= MAX_ANIM_BYTES) return out
-            pi++
         }
         throw UserError("Quedó muy pesado. Prueba con un clip más corto.")
     }
