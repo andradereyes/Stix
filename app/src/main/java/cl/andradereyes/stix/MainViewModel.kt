@@ -70,6 +70,8 @@ data class EditorState(
     /** Momento del video (ms) que corresponde a cada fotograma de la vista previa. */
     val playTimes: List<Long> = emptyList(),
     val playFrameMs: Long = 100L,
+    /** Cuadros de la vista previa que ya están listos, para reproducir mientras se cargan los demás. */
+    val partialFrames: List<Bitmap> = emptyList(),
     val loadingPlayback: Boolean = false,
     /** Cuánto lleva preparada la vista previa animada (0..1). */
     val playProgress: Float = 0f,
@@ -315,7 +317,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private fun EditorState.resetPlayback() =
-        copy(playFrames = null, playTimes = emptyList(), loadingPlayback = false, playProgress = 0f)
+        copy(playFrames = null, playTimes = emptyList(), partialFrames = emptyList(), loadingPlayback = false, playProgress = 0f)
 
     /**
      * Cada vez que cambia el tramo: mide cuánto cabe en 500 KB y deja lista la vista previa,
@@ -445,15 +447,19 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     fun preparePlayback() {
         val ed = _state.value.editor ?: return
         if (ed.playFrames != null || ed.loadingPlayback || !ed.canAnimate) return
-        updateEditor(ed.source) { it.copy(loadingPlayback = true, playProgress = 0f) }
+        // Crear el sticker final compite por el mismo video: la vista previa va primero.
+        realJob?.cancel()
         val start = ed.startMs
         val end = ed.clipEndMs
         val loop = ed.loop
         val fps = ed.fps
+        val dur = (end - start).coerceAtLeast(100L)
+        val n = (dur * fps / 1000L).toInt().coerceIn(2, MAX_PREVIEW_FRAMES)
+        updateEditor(ed.source) {
+            it.copy(loadingPlayback = true, playProgress = 0f, partialFrames = emptyList(), playFrameMs = dur / n)
+        }
         playJob?.cancel()
         playJob = viewModelScope.launch {
-            val dur = (end - start).coerceAtLeast(100L)
-            val n = (dur * fps / 1000L).toInt().coerceIn(2, MAX_PREVIEW_FRAMES)
             val times = List(n) { i -> start + dur * i / n }
             val forward = withContext(Dispatchers.Default) {
                 val job = coroutineContext[Job]
@@ -462,7 +468,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     runCatching {
                         ed.source.framesAt(times, PREVIEW_SIDE, { job?.isActive == false }) { i, b ->
                             out += StickerRenderer.thumb(b, PREVIEW_SIDE)
-                            if (i % 4 == 3) updateEditor(ed.source) { it.copy(playProgress = (i + 1f) / n) }
+                            if (i % 4 == 3) {
+                                val ready = out.toList()
+                                updateEditor(ed.source) { it.copy(playProgress = (i + 1f) / n, partialFrames = ready) }
+                            }
                             job?.isActive != false
                         }
                     }.onFailure { if (it is CancellationException) throw it }
@@ -504,6 +513,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         playFrames = frames,
                         playTimes = frameTimes,
                         playFrameMs = dur / n,
+                        partialFrames = emptyList(),
                         loadingPlayback = false,
                         playProgress = 1f,
                     )

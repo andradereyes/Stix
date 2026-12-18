@@ -6,6 +6,9 @@ import android.graphics.Paint
 import android.graphics.drawable.AnimatedImageDrawable
 import android.media.MediaPlayer
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.RowScope
@@ -124,6 +127,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
@@ -204,6 +208,20 @@ fun EditorScreen(
     var frame by remember(ed.source) { mutableIntStateOf(0) }
     var soundMenu by remember { mutableStateOf(false) }
     var tray by remember(ed.source) { mutableStateOf<Tray?>(null) }
+    // Segundo que se muestra arriba del lienzo al tocar o arrastrar la tira.
+    var scrubS by remember { mutableStateOf<Float?>(null) }
+    var lastScrubS by remember { mutableFloatStateOf(0f) }
+    var scrubAt by remember { mutableLongStateOf(0L) }
+    fun scrub(s: Float) {
+        scrubS = s
+        lastScrubS = s
+        scrubAt = System.nanoTime()
+    }
+    LaunchedEffect(scrubAt) {
+        if (scrubS == null) return@LaunchedEffect
+        delay(SCRUB_LABEL_MS)
+        scrubS = null
+    }
     val frames = ed.playFrames
     val animatedMode = ed.animatedMode
     val range = ed.soundRange
@@ -221,26 +239,41 @@ fun EditorScreen(
         player?.runCatching { if (isPlaying) pause() }
     }
 
+    // Mientras se cargan, se reproducen los cuadros que ya están listos.
+    val shownFrames: List<Bitmap>? = frames ?: ed.partialFrames.takeIf { it.isNotEmpty() }
+    val currentFrames by rememberUpdatedState(shownFrames)
+    val frameMs by rememberUpdatedState(ed.playFrameMs)
     LaunchedEffect(playing, frames, range, player) {
         frame = 0
         if (!playing) {
             pauseSound()
             return@LaunchedEffect
         }
-        if (animatedMode && frames != null) {
+        if (animatedMode) {
             var elapsed = 0L
-            playSound()
+            var started = false
             while (true) {
-                delay(ed.playFrameMs)
-                elapsed += ed.playFrameMs
-                if (range != null && elapsed >= range.second) pauseSound()
-                frame = (frame + 1) % frames.size
-                if (frame == 0) {
-                    elapsed = 0
+                val list = currentFrames
+                if (list == null) {
+                    delay(WAIT_FRAMES_MS)
+                    continue
+                }
+                if (!started) {
+                    started = true
                     playSound()
                 }
+                delay(frameMs)
+                elapsed += frameMs
+                if (range != null && elapsed >= range.second) pauseSound()
+                if (frame + 1 >= list.size) {
+                    frame = 0
+                    elapsed = 0
+                    playSound()
+                } else {
+                    frame++
+                }
             }
-        } else if (!animatedMode && range != null) {
+        } else if (range != null) {
             playSound()
             delay(range.second)
             pauseSound()
@@ -250,9 +283,14 @@ fun EditorScreen(
     LaunchedEffect(playing, frames == null) {
         if (playing && frames == null && animatedMode) onPreparePlay()
     }
-    val playheadMs: Long? = if (playing && frames != null && animatedMode) ed.playTimes.getOrNull(frame % frames.size) else null
+    val playing2 = playing && animatedMode && shownFrames != null
+    val playheadMs: Long? = when {
+        !playing2 -> null
+        frames != null -> ed.playTimes.getOrNull(frame % frames.size)
+        else -> ed.startMs + frame * ed.playFrameMs
+    }
     if (!animatedMode && range == null && playing) playing = false
-    val bitmap: Bitmap = if (playing && frames != null && animatedMode) frames[frame % frames.size] else ed.preview
+    val bitmap: Bitmap = if (playing2) shownFrames!![frame % shownFrames.size] else ed.preview
 
     // Si el sticker real ya está hecho, al reproducir se ve ese, tal cual quedará en WhatsApp.
     val realBytes = if (animatedMode && ed.realReady) ed.real?.bytes else null
@@ -293,8 +331,30 @@ fun EditorScreen(
                     }
                 }
             }
-            FilledIconButton(onClick = { onSave(shown) }, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.Rounded.Check, contentDescription = "Listo")
+            Box {
+                FilledIconButton(onClick = { onSave(shown) }, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Rounded.Check, contentDescription = "Listo")
+                }
+                // Puntito verde: el sticker final ya está hecho y se guarda al tiro.
+                val ready by animateFloatAsState(
+                    if (realBytes != null) 1f else 0f,
+                    spring(dampingRatio = 0.45f, stiffness = 500f),
+                    label = "ready",
+                )
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .size(14.dp)
+                        .graphicsLayer {
+                            scaleX = ready
+                            scaleY = ready
+                        }
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                        .padding(2.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.tertiary),
+                )
             }
         }
     }
@@ -386,21 +446,20 @@ fun EditorScreen(
                     }
                 }
 
-                if (realBytes != null && snap == null) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.tertiary,
-                        contentColor = MaterialTheme.colorScheme.onTertiary,
-                        modifier = Modifier.align(Alignment.TopStart).padding(12.dp),
-                    ) {
-                        Row(
-                            Modifier.padding(start = 8.dp, end = 10.dp, top = 3.dp, bottom = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(Icons.Rounded.Verified, contentDescription = null, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Real", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                        }
+                // El segundo que se tocó o se está arrastrando en la tira.
+                AnimatedVisibility(
+                    visible = scrubS != null && snap == null,
+                    enter = fadeIn(tween(120)),
+                    exit = fadeOut(tween(250)),
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
+                ) {
+                    Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.6f), contentColor = Color.White) {
+                        Text(
+                            fmt(lastScrubS),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
                     }
                 }
 
@@ -441,44 +500,15 @@ fun EditorScreen(
 
                 // Play / pausa para ver (y oír) cómo queda.
                 if (animatedMode || range != null) {
-                    // Mientras se prepara la vista previa, un anillo se va llenando alrededor del play.
-                    val preparing = animatedMode && frames == null
-                    val progress by animateFloatAsState(
-                        if (preparing) ed.playProgress else 1f,
-                        tween(250),
-                        label = "ring",
-                    )
-                    Box(
-                        Modifier.align(Alignment.BottomEnd).padding(10.dp).size(54.dp),
-                        contentAlignment = Alignment.Center,
+                    // Parte al instante con los cuadros listos; lo que falta se ve cargando bajo la tira.
+                    FilledIconButton(
+                        onClick = { playing = !playing },
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(13.dp).size(48.dp),
                     ) {
-                        if (preparing) {
-                            CircularProgressIndicator(
-                                progress = { progress },
-                                modifier = Modifier.fillMaxSize(),
-                                strokeWidth = 3.dp,
-                                trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
-                                strokeCap = StrokeCap.Round,
-                                gapSize = 0.dp,
-                            )
-                        }
-                        FilledIconButton(
-                            onClick = { playing = !playing },
-                            modifier = Modifier.size(if (preparing) 42.dp else 48.dp),
-                            colors = if (preparing) {
-                                IconButtonDefaults.filledIconButtonColors(
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    contentColor = MaterialTheme.colorScheme.primary,
-                                )
-                            } else {
-                                IconButtonDefaults.filledIconButtonColors()
-                            },
-                        ) {
-                            Icon(
-                                if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = if (playing) "Pausa" else "Reproducir",
-                            )
-                        }
+                        Icon(
+                            if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (playing) "Pausa" else "Reproducir",
+                        )
                     }
                 }
             }
@@ -545,10 +575,30 @@ fun EditorScreen(
                     }
                     val limit = ed.maxMsFor(ed.motion) / 1000f
                     val cutFrom = min(range2.endInclusive, range2.start + limit)
+                    fun commitRange() = onRange((range2.start * 1000).toLong(), (range2.endInclusive * 1000).toLong())
                     Filmstrip(
                         ed.filmstrip,
                         start = range2.start / totalS,
                         end = range2.endInclusive / totalS,
+                        loaded = if (ed.loadingPlayback) ed.playProgress else null,
+                        // Tocar la tira lleva la selección ahí; arrastrarla la va moviendo.
+                        onTap = { f ->
+                            playing = false
+                            val at = f * totalS
+                            val s = (at - clip / 2).coerceIn(0f, max(0f, totalS - clip))
+                            range2 = s..(s + clip)
+                            commitRange()
+                            onFrame((at * 1000).toLong())
+                            scrub(at)
+                        },
+                        onDrag = { df ->
+                            playing = false
+                            val s = (range2.start + df * totalS).coerceIn(0f, max(0f, totalS - clip))
+                            range2 = s..(s + clip)
+                            onFrame((s * 1000).toLong())
+                            scrub(s)
+                        },
+                        onDragEnd = { commitRange() },
                         cutFrom = cutFrom / totalS,
                         marker = playheadMs?.let { it / 1000f / totalS },
                     )
@@ -686,6 +736,9 @@ private fun rememberPlayer(file: File?): MediaPlayer? {
 }
 
 private enum class Tray { FRAME, MOTION }
+
+private const val WAIT_FRAMES_MS = 30L
+private const val SCRUB_LABEL_MS = 1_100L
 
 @Composable
 private fun CapsuleButton(
@@ -928,21 +981,72 @@ private fun Filmstrip(
     end: Float = 1f,
     cutFrom: Float = end,
     marker: Float? = null,
+    /** Cuánto de la vista previa ya está listo (0..1), o null si no se está cargando. */
+    loaded: Float? = null,
+    onTap: ((Float) -> Unit)? = null,
+    onDrag: ((Float) -> Unit)? = null,
+    onDragEnd: (() -> Unit)? = null,
 ) {
     val accent = MaterialTheme.colorScheme.primary
     val cutColor = MaterialTheme.colorScheme.error
+    val loadColor = MaterialTheme.colorScheme.tertiary
     val cut = end - cutFrom > 0.004f
+    val selecting = start > 0.001f || end < 0.999f
+    val tap by rememberUpdatedState(onTap)
+    val drag by rememberUpdatedState(onDrag)
+    val dragEnd by rememberUpdatedState(onDragEnd)
+    val haptic = LocalHapticFeedback.current
     Box(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp)
             .height(48.dp)
+            .then(
+                if (onTap == null) {
+                    Modifier
+                } else {
+                    Modifier
+                        .pointerInput(Unit) {
+                            detectTapGestures { p ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                tap?.invoke((p.x / size.width).coerceIn(0f, 1f))
+                            }
+                        }
+                        .pointerInput(Unit) {
+                            detectHorizontalDragGestures(
+                                onDragEnd = { dragEnd?.invoke() },
+                                onDragCancel = { dragEnd?.invoke() },
+                            ) { change, amount ->
+                                change.consume()
+                                drag?.invoke(amount / size.width)
+                            }
+                        }
+                }
+            )
             .clip(RoundedCornerShape(14.dp))
             .drawWithContent {
                 drawContent()
                 val dim = Color.Black.copy(alpha = 0.55f)
                 drawRect(dim, Offset.Zero, Size(size.width * start, size.height))
                 drawRect(dim, Offset(size.width * end, 0f), Size(size.width * (1f - end), size.height))
+                if (selecting) {
+                    // Marco de la selección, para que se vea qué parte se puede arrastrar.
+                    val stroke = 3.dp.toPx()
+                    drawRoundRect(
+                        accent,
+                        topLeft = Offset(size.width * start + stroke / 2, stroke / 2),
+                        size = Size(size.width * (end - start) - stroke, size.height - stroke),
+                        cornerRadius = CornerRadius(12.dp.toPx()),
+                        style = Stroke(stroke),
+                    )
+                }
+                if (loaded != null) {
+                    // Hasta dónde ya se puede reproducir.
+                    val from = size.width * start
+                    val to = from + size.width * (cutFrom - start) * loaded.coerceIn(0f, 1f)
+                    val h = 3.dp.toPx()
+                    drawRect(loadColor, Offset(from, size.height - h), Size(to - from, h))
+                }
                 if (cut) {
                     // Lo que el modo elegido deja fuera: rayado.
                     val left = size.width * cutFrom
