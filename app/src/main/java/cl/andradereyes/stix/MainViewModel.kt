@@ -310,7 +310,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (ed.transform == t) return
         realJob?.cancel()
         updateEditor(ed.source) { it.copy(transform = t) }
-        scheduleReal()
+        // Cuánto cabe depende de cuánto del cuadro ocupa el video: se vuelve a medir.
+        if (ed.animatedMode) refreshClip() else scheduleReal()
     }
 
     private fun EditorState.resetPlayback() =
@@ -327,19 +328,22 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         clipJob = viewModelScope.launch {
             val plan = withContext(Dispatchers.Default) {
                 sourceLock.withLock {
-                    runCatching { StickerRenderer.analyze(ed.source, ed.startMs, ed.endMs, ed.loop) }
+                    runCatching { StickerRenderer.analyze(ed.source, ed.startMs, ed.endMs, ed.loop, ed.transform) }
                         .onFailure { if (it is CancellationException) throw it }
                         .getOrNull()
                 }
             }
             updateEditor(ed.source) {
                 if (plan != null && it.startMs == ed.startMs && it.endMs == ed.endMs && it.loop == ed.loop) {
-                    it.copy(plan = plan).resetPlayback()
+                    val next = it.copy(plan = plan)
+                    // Si el tramo y los cuadros por segundo no cambian, la vista previa ya hecha sirve.
+                    if (next.clipEndMs == it.clipEndMs && next.fps == it.fps) next else next.resetPlayback()
                 } else {
                     it
                 }
             }
             preparePlayback()
+            scheduleReal()
         }
     }
 

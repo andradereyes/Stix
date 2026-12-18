@@ -10,6 +10,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
@@ -113,9 +114,19 @@ object StickerRenderer {
     /** El bumerán repite casi todos los fotogramas: el archivo final pesa casi el doble. */
     private fun weight(loop: LoopMode) = if (loop == LoopMode.BOOMERANG) 2.0 else 1.0
 
-    /** Lo que cabe en 500 KB: el espacio se reparte entre duración y cuadros por segundo. */
-    data class ClipPlan(val perFrameBytes: Double, val loop: LoopMode) {
-        private val frames get() = MAX_ANIM_BYTES * 0.9 / weight(loop) / perFrameBytes
+    /**
+     * Lo que cabe en 500 KB: el espacio se reparte entre duración y cuadros por segundo.
+     * [keyBytes] es el primer cuadro (completo) y [deltaBytes] lo que pesa en promedio cada cuadro
+     * siguiente, ambos medidos a [ESTIMATE_QUALITY]. Se calcula a [PLAN_QUALITY], la calidad que el
+     * creador del sticker acepta antes de empezar a quitar cuadros.
+     */
+    data class ClipPlan(val keyBytes: Double, val deltaBytes: Double, val loop: LoopMode) {
+        private val frames: Double
+            get() {
+                val scale = exp((PLAN_QUALITY - ESTIMATE_QUALITY) / QUALITY_SLOPE)
+                val budget = MAX_ANIM_BYTES * 0.9 / weight(loop) - keyBytes * scale
+                return 1 + max(0.0, budget) / max(1.0, deltaBytes * scale)
+            }
 
         /** Tramo más largo (ms) que cabe a [fps] cuadros por segundo. */
         fun maxMsAt(fps: Int): Long = min(maxClipMs(loop), (frames / fps * 1000).toLong()).coerceAtLeast(500L)
@@ -132,9 +143,8 @@ object StickerRenderer {
      * del medio del tramo de la misma forma que el sticker final. Es una estimación;
      * al crear el sticker se mide el peso real.
      */
-    suspend fun analyze(source: FrameSource, startMs: Long, endMs: Long, loop: LoopMode): ClipPlan {
+    suspend fun analyze(source: FrameSource, startMs: Long, endMs: Long, loop: LoopMode, t: Transform): ClipPlan {
         val duration = (endMs - startMs).coerceIn(200L, maxClipMs(loop))
-        val fill = Transform(scale = max(source.width, source.height).toFloat() / max(1, min(source.width, source.height)))
         val n = 8
         val step = 1000L / 15
         val first = (startMs + duration / 2 - n * step / 2).coerceAtLeast(startMs)
@@ -142,17 +152,27 @@ object StickerRenderer {
         val packer = FramePacker(diff = loop != LoopMode.BOOMERANG, quality = ESTIMATE_QUALITY, frameMs = step.toInt())
         val canvas = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
         val job = currentCoroutineContext()[Job]
-        source.framesAt(times, SOURCE_SIDE, { job?.isActive == false }) { _, bmp ->
-            render(bmp, fill, canvas)
+        var key = 0L
+        source.framesAt(times, SOURCE_SIDE, { job?.isActive == false }) { i, bmp ->
+            render(bmp, t, canvas)
             packer.add(canvas)
+            if (i == 0) key = packer.total
             job?.isActive != false
         }
         currentCoroutineContext().ensureActive()
-        val count = max(1, packer.count)
-        return ClipPlan(max(1.0, packer.total.toDouble() / count), loop)
+        val deltas = max(1, packer.count - 1)
+        return ClipPlan(
+            keyBytes = max(1.0, key.toDouble()),
+            deltaBytes = max(1.0, (packer.total - key).toDouble() / deltas),
+            loop = loop,
+        )
     }
 
     private const val ESTIMATE_QUALITY = 60
+    private const val PLAN_QUALITY = 42
+
+    /** El peso de WebP cambia más o menos e veces cada 24 puntos de calidad. */
+    private const val QUALITY_SLOPE = 24.0
     private const val MIN_QUALITY = 35
     private const val FLOOR_QUALITY = 10
 
@@ -291,7 +311,7 @@ object StickerRenderer {
             }
 
             // El peso de WebP baja más o menos parejo con el logaritmo de la calidad pedida.
-            val next = q - (24 * ln(projected / (MAX_ANIM_BYTES * 0.95))).roundToInt() - 2
+            val next = q - (QUALITY_SLOPE * ln(projected / (MAX_ANIM_BYTES * 0.95))).roundToInt() - 2
             if (next >= MIN_QUALITY || f == FPS_STEPS.last()) {
                 if (q <= FLOOR_QUALITY) break
                 q = next.coerceIn(FLOOR_QUALITY, q - 1)
