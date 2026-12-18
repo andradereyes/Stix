@@ -39,7 +39,8 @@ import kotlin.math.max
 import kotlin.math.min
 
 /** Qué está haciendo la app ahora. progress = null significa "sin porcentaje". */
-data class Busy(val label: String, val progress: Float? = null)
+/** Trabajo en curso: etapa, avance (si se sabe) y cuadros del video para mostrar mientras tanto. */
+data class Busy(val label: String, val progress: Float? = null, val frames: List<Bitmap> = emptyList())
 
 /** Aviso corto que sale abajo. */
 data class Notice(val text: String, val ok: Boolean = false)
@@ -176,8 +177,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     private var realJob: Job? = null
     private var filmstripJob: Job? = null
 
-    private fun busy(label: String, progress: Float? = null) =
-        _state.update { it.copy(busy = Busy(label, progress)) }
+    /** Cambia la etapa; los cuadros que ya se estaban mostrando siguen. */
+    private fun busy(label: String, progress: Float? = null, frames: List<Bitmap>? = null) =
+        _state.update { it.copy(busy = Busy(label, progress, frames ?: it.busy?.frames.orEmpty())) }
 
     // ---------- Entrada ----------
 
@@ -221,6 +223,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 val preview = withContext(Dispatchers.Default) {
                     source.frameAt(0).copy(Bitmap.Config.ARGB_8888, false)
                 }
+                // El video aparece dentro de la forma de carga antes de pasar al editor.
+                busy("Preparando editor", frames = listOf(StickerRenderer.thumb(preview, BUSY_SIDE)))
+                delay(BUSY_REVEAL_MS)
                 val videoAudio = withContext(Dispatchers.IO) { source.audioFile }
                 _state.update {
                     it.copy(
@@ -529,7 +534,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val ed = _state.value.editor ?: return
         if (_state.value.busy != null) return
         val animated = ed.animatedMode
-        busy("Creando sticker", 0f)
+        val clip = ed.playFrames?.takeIf { animated }?.let { f -> f.filterIndexed { i, _ -> i % max(1, f.size / 16) == 0 } }
+        busy("Creando sticker", 0f, frames = clip ?: listOf(StickerRenderer.thumb(ed.preview, BUSY_SIDE)))
         workJob = viewModelScope.launch {
             try {
                 val bytes = withContext(Dispatchers.Default) {
@@ -651,6 +657,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     companion object {
         const val WAVE_BINS = 64
         private const val REAL_DELAY_MS = 800L
+        private const val BUSY_SIDE = 200
+        private const val BUSY_REVEAL_MS = 700L
         private const val PREVIEW_SIDE = 300
         private const val MAX_PREVIEW_FRAMES = 240
     }

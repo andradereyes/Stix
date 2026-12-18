@@ -1,5 +1,11 @@
 package cl.andradereyes.stix.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.ui.draw.blur
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import androidx.activity.compose.BackHandler
@@ -86,8 +92,11 @@ fun StixApp(vm: MainViewModel) {
 
     Surface(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize()) {
+            // Lo de atrás se desenfoca mientras la app trabaja (Android 12 o más nuevo).
+            val blur by animateDpAsState(if (s.busy != null) 14.dp else 0.dp, tween(300), label = "blur")
             AnimatedContent(
                 targetState = s.editor,
+                modifier = Modifier.blur(blur),
                 transitionSpec = { fadeIn() togetherWith fadeOut() },
                 contentKey = { it != null },
                 label = "screen",
@@ -128,7 +137,15 @@ fun StixApp(vm: MainViewModel) {
                 }
             }
 
-            s.busy?.let { BusyOverlay(it, onCancel = vm::cancelWork) }
+            var lastBusy by remember { mutableStateOf(s.busy) }
+            if (s.busy != null) lastBusy = s.busy
+            AnimatedVisibility(
+                visible = s.busy != null,
+                enter = fadeIn(tween(200)) + scaleIn(tween(250), initialScale = 0.94f),
+                exit = fadeOut(tween(250)) + scaleOut(tween(250), targetScale = 1.04f),
+            ) {
+                lastBusy?.let { BusyOverlay(it, onCancel = vm::cancelWork) }
+            }
 
             // Los avisos salen abajo, sobre la barra, y se cierran al tocarlos.
             NoticeHost(

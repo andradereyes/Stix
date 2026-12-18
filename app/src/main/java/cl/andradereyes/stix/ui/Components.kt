@@ -1,5 +1,22 @@
 package cl.andradereyes.stix.ui
 
+import android.graphics.Bitmap
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.runtime.mutableIntStateOf
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
@@ -201,43 +218,6 @@ private fun noticeTint(ok: Boolean, onDark: Boolean): Color = when {
     else -> Color(0xFF9A6B3F)
 }
 
-/** Tres "stickers" que saltan y giran: el indicador de carga de la app. */
-@Composable
-fun StickerLoader(modifier: Modifier = Modifier) {
-    val colors = listOf(
-        MaterialTheme.colorScheme.primary,
-        MaterialTheme.colorScheme.tertiary,
-        MaterialTheme.colorScheme.secondary,
-    )
-    val transition = rememberInfiniteTransition(label = "loader")
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        colors.forEachIndexed { i, color ->
-            val t by transition.animateFloat(
-                initialValue = 0f,
-                targetValue = 1f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(620, easing = FastOutSlowInEasing),
-                    repeatMode = RepeatMode.Reverse,
-                    initialStartOffset = StartOffset(i * 140),
-                ),
-                label = "b$i",
-            )
-            Box(
-                Modifier
-                    .size(18.dp)
-                    .graphicsLayer {
-                        translationY = -14.dp.toPx() * t
-                        rotationZ = -12f + 24f * t
-                        scaleX = 0.9f + 0.15f * t
-                        scaleY = 0.9f + 0.15f * t
-                    }
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(color)
-            )
-        }
-    }
-}
-
 /** Muestra un sticker WebP; si es animado, se mueve. Mientras carga, muestra un skeleton. */
 @Composable
 fun StickerImage(file: File, modifier: Modifier = Modifier) {
@@ -263,29 +243,35 @@ fun StickerImage(file: File, modifier: Modifier = Modifier) {
     }
 }
 
-/** Tarjeta de "trabajando": dice en qué etapa va y, si se sabe, cuánto falta. */
+/**
+ * Tarjeta de "trabajando": una forma que gira y cambia de color; cuando ya hay cuadros del video,
+ * aparecen dentro de la misma forma con un fundido, sin corte. Abajo, la etapa y una barra ondulada.
+ */
 @Composable
 fun BusyOverlay(busy: Busy, onCancel: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.45f))
+            .background(Color.Black.copy(alpha = 0.3f))
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {},
         contentAlignment = Alignment.Center,
     ) {
         Surface(
             shape = RoundedCornerShape(32.dp),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shadowElevation = 12.dp,
+            shadowElevation = 16.dp,
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 28.dp, vertical = 26.dp).width(240.dp),
+                modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 28.dp, bottom = 8.dp).width(200.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                StickerLoader(Modifier.height(44.dp).padding(top = 14.dp))
+                MorphBlob(busy.frames, Modifier.size(92.dp))
                 AnimatedContent(
                     targetState = busy.label,
-                    transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(200)) },
+                    transitionSpec = {
+                        (fadeIn(tween(350)) + slideInVertically(tween(350)) { it / 3 }) togetherWith
+                            (fadeOut(tween(250)) + slideOutVertically(tween(250)) { -it / 3 })
+                    },
                     label = "label",
                 ) { label ->
                     Text(
@@ -293,24 +279,147 @@ fun BusyOverlay(busy: Busy, onCancel: () -> Unit) {
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth().padding(top = 18.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 20.dp),
                     )
                 }
-                val p = busy.progress
-                val shown by animateFloatAsState(p ?: 0f, tween(180), label = "p")
-                Box(Modifier.fillMaxWidth().height(28.dp), contentAlignment = Alignment.Center) {
-                    if (p != null) {
-                        LinearProgressIndicator(
-                            progress = { shown },
-                            modifier = Modifier.fillMaxWidth().height(6.dp),
-                            strokeCap = StrokeCap.Round,
-                            gapSize = 0.dp,
-                            drawStopIndicator = {},
-                        )
-                    }
-                }
-                TextButton(onClick = onCancel) { Text("Cancelar") }
+                WavyProgress(busy.progress, Modifier.fillMaxWidth().padding(top = 14.dp).height(12.dp))
+                TextButton(onClick = onCancel, modifier = Modifier.padding(top = 6.dp)) { Text("Cancelar") }
             }
+        }
+    }
+}
+
+/** Forma orgánica que gira y cambia de color; con [frames], los muestra adentro pasando como un GIF. */
+@Composable
+fun MorphBlob(frames: List<Bitmap>, modifier: Modifier = Modifier) {
+    val c = MaterialTheme.colorScheme
+    val palette = listOf(c.primary, c.tertiary, c.secondary, c.error)
+    val transition = rememberInfiniteTransition(label = "blob")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(3000, easing = LinearEasing)),
+        label = "phase",
+    )
+    val spin by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(6000, easing = LinearEasing)),
+        label = "spin",
+    )
+    val images = remember(frames) { frames.map { it.asImageBitmap() } }
+    val shown by animateFloatAsState(
+        if (images.isEmpty()) 0f else 1f,
+        tween(1000, easing = FastOutSlowInEasing),
+        label = "shown",
+    )
+    var index by remember { mutableIntStateOf(0) }
+    LaunchedEffect(images) {
+        index = 0
+        while (images.size > 1) {
+            delay(BLOB_FRAME_MS)
+            index = (index + 1) % images.size
+        }
+    }
+    val path = remember { Path() }
+    Canvas(modifier) {
+        blobPath(path, size, phase, spin, settle = shown)
+        val k = phase * palette.size
+        val i = k.toInt() % palette.size
+        val color = lerp(palette[i], palette[(i + 1) % palette.size], k - k.toInt())
+        clipPath(path) {
+            drawRect(color)
+            val img = images.getOrNull(index % max(1, images.size))
+            if (img != null && shown > 0f) {
+                // Entra un poco más grande y se asienta mientras aparece.
+                val zoom = 1.35f - 0.35f * shown
+                val cover = max(size.width / img.width, size.height / img.height) * zoom
+                val w = img.width * cover
+                val h = img.height * cover
+                drawImage(
+                    img,
+                    dstOffset = IntOffset(((size.width - w) / 2).toInt(), ((size.height - h) / 2).toInt()),
+                    dstSize = IntSize(w.toInt(), h.toInt()),
+                    alpha = shown,
+                    filterQuality = FilterQuality.Medium,
+                )
+            }
+        }
+    }
+}
+
+private const val BLOB_FRAME_MS = 120L
+
+/**
+ * Contorno que respira: un círculo con ondas suaves que se mueven y giran.
+ * Con [settle] en 1 queda quieto como un cuadrado de puntas redondas, para mostrar el video.
+ */
+private fun blobPath(path: Path, size: Size, phase: Float, spin: Float, settle: Float) {
+    path.reset()
+    val cx = size.width / 2
+    val cy = size.height / 2
+    val radius = min(cx, cy) * 0.86f
+    val p = phase * 2 * PI.toFloat()
+    val rot = spin * 2 * PI.toFloat()
+    val steps = 96
+    for (s in 0..steps) {
+        val a = s * 2 * PI.toFloat() / steps
+        val wobble = 0.07f * sin(3 * (a - rot) + p) + 0.05f * sin(2 * (a - rot) - 2 * p) + 0.03f * sin(5 * (a - rot) + 3 * p)
+        val ca = abs(cos(a))
+        val sa = abs(sin(a))
+        // Superelipse: un cuadrado con las puntas bien redondeadas.
+        val square = radius * 0.98f / (ca.pow(4) + sa.pow(4)).pow(0.25f)
+        val r = radius * (1f + wobble) * (1f - settle) + square * settle
+        val x = cx + r * cos(a)
+        val y = cy + r * sin(a)
+        if (s == 0) path.moveTo(x, y) else path.lineTo(x, y)
+    }
+    path.close()
+}
+
+/** Barra ondulada: lo avanzado ondea, lo que falta es una línea recta. Sin [progress], una ola recorre la barra. */
+@Composable
+fun WavyProgress(progress: Float?, modifier: Modifier = Modifier) {
+    val c = MaterialTheme.colorScheme
+    val transition = rememberInfiniteTransition(label = "wave")
+    val shift by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
+        label = "shift",
+    )
+    val sweep by transition.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1400, easing = FastOutSlowInEasing)),
+        label = "sweep",
+    )
+    val shown by animateFloatAsState(progress ?: 0f, tween(250), label = "p")
+    val path = remember { Path() }
+    Canvas(modifier) {
+        val stroke = 2.5.dp.toPx()
+        val wave = 24.dp.toPx()
+        val amp = 3.dp.toPx()
+        val gap = 4.dp.toPx()
+        val mid = size.height / 2
+        val (from, to) = if (progress != null) 0f to size.width * shown
+        else (size.width * sweep).coerceAtLeast(0f) to (size.width * (sweep + 0.35f)).coerceAtMost(size.width)
+        // Lo que no ondea: la vía recta, con un respiro a cada lado de la ola.
+        if (from - gap > 0f) {
+            drawLine(c.surfaceVariant, Offset(0f, mid), Offset(from - gap, mid), stroke, StrokeCap.Round)
+        }
+        if (to + gap < size.width) {
+            drawLine(c.surfaceVariant, Offset(to + gap, mid), Offset(size.width, mid), stroke, StrokeCap.Round)
+        }
+        if (to - from > 1f) {
+            path.reset()
+            var x = from
+            while (x <= to) {
+                val y = mid + amp * sin(((x / wave) - shift) * 2 * PI.toFloat())
+                if (x == from) path.moveTo(x, y) else path.lineTo(x, y)
+                x += 1.5f
+            }
+            drawPath(path, c.primary, style = Stroke(stroke, cap = StrokeCap.Round))
         }
     }
 }
