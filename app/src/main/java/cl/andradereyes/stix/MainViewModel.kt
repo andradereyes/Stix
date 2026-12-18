@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import cl.andradereyes.stix.data.Pack
 import cl.andradereyes.stix.data.StickerStore
 import cl.andradereyes.stix.data.WhatsApp
+import cl.andradereyes.stix.media.AudioClip
 import cl.andradereyes.stix.media.Downloader
 import cl.andradereyes.stix.media.FrameSource
 import cl.andradereyes.stix.media.LoopMode
@@ -31,10 +32,26 @@ import java.io.File
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import kotlin.math.max
 import kotlin.math.min
 
 /** Qué está haciendo la app ahora. progress = null significa "sin porcentaje". */
 data class Busy(val label: String, val progress: Float? = null)
+
+/** Aviso corto que sale abajo. */
+data class Notice(val text: String, val ok: Boolean = false)
+
+enum class SoundMode { NONE, VIDEO, FILE }
+
+/** Sonido elegido en el editor. [envelope] es la forma de onda de todo el archivo. */
+data class Sound(
+    val mode: SoundMode = SoundMode.NONE,
+    val file: File? = null,
+    val durationMs: Long = 0,
+    val envelope: FloatArray? = null,
+    /** Dónde empieza el tramo cuando el sonido viene de un archivo aparte. */
+    val offsetMs: Long = 0,
+)
 
 data class EditorState(
     val source: FrameSource,
@@ -50,15 +67,41 @@ data class EditorState(
     val playTimes: List<Long> = emptyList(),
     val playFrameMs: Long = 100L,
     val loadingPlayback: Boolean = false,
+    /** Pista de sonido del propio video, si tiene. */
+    val videoAudio: File? = null,
+    val sound: Sound = Sound(),
 ) {
     val canAnimate get() = source.durationMs > 0
+    val animatedMode get() = animated && canAnimate
+
+    /** Largo del sticker animado ya con el efecto de bucle. */
+    val finalLenMs get() = (endMs - startMs) * (if (loop == LoopMode.BOOMERANG) 2 else 1)
+
+    /** Cuánto dura el sonido como máximo: lo que dura la animación, o 10 s en un sticker fijo. */
+    val soundWindowMs get() = if (animatedMode) min(finalLenMs, AudioClip.MAX_MS) else AudioClip.MAX_MS
+
+    /** Tramo (inicio, largo) del archivo de sonido que irá en el sticker, o null si va sin sonido. */
+    val soundRange: Pair<Long, Long>?
+        get() = when (sound.mode) {
+            SoundMode.NONE -> null
+            SoundMode.VIDEO -> {
+                val start = if (animatedMode) startMs else previewMs
+                val len = if (animatedMode) endMs - startMs else soundWindowMs
+                start to min(len, sound.durationMs - start).coerceAtLeast(0)
+            }
+            SoundMode.FILE -> sound.offsetMs to min(soundWindowMs, sound.durationMs - sound.offsetMs).coerceAtLeast(0)
+        }
 }
+
+/** Sticker recién guardado: se muestra para ponerle nombre al pack. */
+data class Saved(val pack: Pack, val sticker: String)
 
 data class UiState(
     val packs: List<Pack> = emptyList(),
     val added: Set<String> = emptySet(),
     val busy: Busy? = null,
     val editor: EditorState? = null,
+    val saved: Saved? = null,
 )
 
 class MainViewModel(private val app: Application) : AndroidViewModel(app) {
@@ -68,7 +111,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     val state = _state.asStateFlow()
 
     // Los mensajes van por un canal: así no se pierden aunque la pantalla se redibuje.
-    private val _messages = Channel<String>(Channel.BUFFERED)
+    private val _messages = Channel<Notice>(Channel.BUFFERED)
     val messages = _messages.receiveAsFlow()
 
     private val sourceLock = Mutex()
@@ -94,11 +137,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     fun openUri(uri: Uri) = load {
         withContext(Dispatchers.IO) {
             busy("Abriendo archivo")
-            val file = File(app.cacheDir, "in_${System.currentTimeMillis()}")
-            val input = app.contentResolver.openInputStream(uri) ?: throw UserError("No pude abrir ese archivo")
-            input.use { i -> file.outputStream().use { i.copyTo(it) } }
-            Sources.open(file)
+            Sources.open(copyToCache(uri, "in_"))
         }
+    }
+
+    private fun copyToCache(uri: Uri, prefix: String): File {
+        val file = File(app.cacheDir, "$prefix${System.currentTimeMillis()}")
+        val input = app.contentResolver.openInputStream(uri) ?: throw UserError("No pude abrir ese archivo")
+        input.use { i -> file.outputStream().use { i.copyTo(it) } }
+        return file
     }
 
     private fun load(block: suspend () -> FrameSource) {
@@ -108,13 +155,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         workJob = viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    app.cacheDir.listFiles { f -> f.name.startsWith("in_") }?.forEach { it.delete() }
+                    app.cacheDir.listFiles { f -> f.name.startsWith("in_") || f.name.startsWith("aud_") }
+                        ?.forEach { it.delete() }
                 }
                 val source = block()
                 busy("Preparando editor")
                 val preview = withContext(Dispatchers.Default) {
                     source.frameAt(0).copy(Bitmap.Config.ARGB_8888, false)
                 }
+                val videoAudio = withContext(Dispatchers.IO) { source.audioFile }
                 _state.update {
                     it.copy(
                         editor = EditorState(
@@ -122,6 +171,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                             preview = preview,
                             animated = source.durationMs > 0,
                             endMs = min(source.durationMs, StickerRenderer.MAX_ANIM_MS),
+                            videoAudio = videoAudio,
                         )
                     )
                 }
@@ -152,7 +202,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun setAnimated(animated: Boolean) {
         val ed = _state.value.editor ?: return
-        updateEditor(ed.source) { it.copy(animated = animated) }
+        updateEditor(ed.source) { it.copy(animated = animated).clampSound() }
         if (animated) previewAt(ed.startMs)
     }
 
@@ -162,6 +212,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val end = if (ed.endMs - ed.startMs > maxLen) ed.startMs + maxLen else ed.endMs
         updateEditor(ed.source) {
             it.copy(loop = loop, endMs = end, playFrames = null, playTimes = emptyList(), loadingPlayback = false)
+                .clampSound()
         }
     }
 
@@ -169,6 +220,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val ed = _state.value.editor ?: return
         updateEditor(ed.source) {
             it.copy(startMs = startMs, endMs = endMs, playFrames = null, playTimes = emptyList(), loadingPlayback = false)
+                .clampSound()
         }
         previewAt(startMs)
     }
@@ -182,6 +234,56 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             updateEditor(ed.source) { it.copy(preview = bmp, previewMs = ms) }
         }
+    }
+
+    // ---------- Sonido ----------
+
+    fun soundOff() {
+        val ed = _state.value.editor ?: return
+        updateEditor(ed.source) { it.copy(sound = Sound()) }
+    }
+
+    fun soundFromVideo() {
+        val ed = _state.value.editor ?: return
+        val file = ed.videoAudio ?: return
+        loadSound(ed.source, SoundMode.VIDEO, file)
+    }
+
+    fun soundFromUri(uri: Uri) {
+        val ed = _state.value.editor ?: return
+        viewModelScope.launch {
+            val file = runCatching { withContext(Dispatchers.IO) { copyToCache(uri, "aud_") } }
+                .getOrElse {
+                    showMessage("No pude abrir ese audio")
+                    return@launch
+                }
+            loadSound(ed.source, SoundMode.FILE, file)
+        }
+    }
+
+    private fun loadSound(source: FrameSource, mode: SoundMode, file: File) {
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.Default) {
+                runCatching {
+                    val dur = if (mode == SoundMode.VIDEO) source.durationMs else AudioClip.durationMs(file)
+                    if (dur <= 0) throw UserError("Ese archivo no tiene sonido")
+                    Sound(mode, file, dur, AudioClip.envelope(file, WAVE_BINS, dur))
+                }
+            }
+            loaded.onSuccess { s -> updateEditor(source) { it.copy(sound = s).clampSound() } }
+                .onFailure { showMessage(if (it is UserError) it.message ?: "Ese audio no sirve" else "No pude leer ese audio") }
+        }
+    }
+
+    fun setSoundOffset(ms: Long) {
+        val ed = _state.value.editor ?: return
+        updateEditor(ed.source) { it.copy(sound = it.sound.copy(offsetMs = ms)).clampSound() }
+    }
+
+    private fun EditorState.clampSound(): EditorState {
+        if (sound.mode != SoundMode.FILE) return this
+        val maxOffset = max(0L, sound.durationMs - soundWindowMs)
+        return copy(sound = sound.copy(offsetMs = sound.offsetMs.coerceIn(0L, maxOffset)))
     }
 
     /**
@@ -250,7 +352,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     fun save(t: Transform) {
         val ed = _state.value.editor ?: return
         if (_state.value.busy != null) return
-        val animated = ed.animated && ed.canAnimate
+        val animated = ed.animatedMode
         busy("Creando sticker", 0f)
         workJob = viewModelScope.launch {
             try {
@@ -268,18 +370,21 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
+                // Si el sonido no queda como lo pide WhatsApp, el sticker se guarda igual, sin sonido.
+                var soundLost = false
+                val sound = ed.soundRange?.let { (start, len) ->
+                    busy("Preparando el sonido")
+                    withContext(Dispatchers.Default) {
+                        runCatching { AudioClip.make(ed.sound.file!!, start, len) }
+                            .onFailure { if (it is CancellationException) throw it }
+                            .getOrNull()
+                    }.also { if (it == null) soundLost = true }
+                }
                 busy("Guardando")
-                val pack = withContext(Dispatchers.IO) { store.add(bytes, animated) }
+                val pack = withContext(Dispatchers.IO) { store.add(bytes, animated, sound) }
                 closeEditor()
-                _state.update { it.copy(packs = store.packs()) }
-                val missing = StickerStore.MIN_PER_PACK - pack.stickers.size
-                showMessage(
-                    when {
-                        missing > 0 -> "Listo. Faltan $missing para poder agregar el pack a WhatsApp"
-                        pack.id in _state.value.added -> "Listo. Toca «Actualizar» en el pack para verlo en WhatsApp"
-                        else -> "Listo. Ya puedes agregar el pack a WhatsApp"
-                    }
-                )
+                _state.update { it.copy(packs = store.packs(), saved = Saved(pack, pack.stickers.last())) }
+                if (soundLost) showMessage("Guardado sin sonido")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -295,6 +400,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(busy = null) }
     }
 
+    fun dismissSaved() = _state.update { it.copy(saved = null) }
+
     // ---------- Packs ----------
 
     fun stickerFile(pack: Pack, name: String) = store.stickerFile(pack.id, name)
@@ -303,6 +410,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             store.delete(pack.id, name)
             _state.update { it.copy(packs = store.packs()) }
+        }
+    }
+
+    fun rename(packId: String, name: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (store.rename(packId, name)) _state.update { it.copy(packs = store.packs()) }
         }
     }
 
@@ -315,6 +428,20 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * WhatsApp rechazó el pack. Si iba con sonidos, se marcan como rechazados para esta versión de
+     * WhatsApp y se devuelve el pack para reintentar sin ellos. null si no hay nada que reintentar.
+     */
+    fun onRejected(packId: String): Pack? {
+        val pack = store.packs().firstOrNull { it.id == packId } ?: return null
+        val version = WhatsApp.version(app) ?: return null
+        if (!pack.hasSounds || pack.soundsRejectedBy == version) return null
+        store.rejectSounds(packId, version)
+        val updated = store.packs().firstOrNull { it.id == packId }
+        _state.update { it.copy(packs = store.packs()) }
+        return updated
+    }
+
     fun refreshAdded() {
         viewModelScope.launch(Dispatchers.IO) {
             val added = store.packs().filter { WhatsApp.isAdded(app, it) }.map { it.id }.toSet()
@@ -324,8 +451,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     // ---------- Mensajes ----------
 
-    fun showMessage(text: String) {
-        _messages.trySend(text)
+    fun showMessage(text: String, ok: Boolean = false) {
+        _messages.trySend(Notice(text, ok))
     }
 
     private fun friendly(e: Exception): String = when (e) {
@@ -340,4 +467,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         _state.value.editor?.source?.close()
     }
 
+    companion object {
+        const val WAVE_BINS = 64
+    }
 }

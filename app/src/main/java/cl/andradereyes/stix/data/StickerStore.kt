@@ -16,13 +16,21 @@ data class Pack(
     val stickers: List<String>,
     /** Versión que se mandó a WhatsApp la última vez. Si es menor que [version], hay que actualizar. */
     val sentVersion: Int = 0,
+    /** Sticker → archivo .m4a con su sonido. */
+    val sounds: Map<String, String> = emptyMap(),
+    /**
+     * Versión de WhatsApp que rechazó este pack con sonidos. Mientras sea la instalada,
+     * el pack se entrega sin sonidos; al actualizar WhatsApp se vuelve a intentar con ellos.
+     */
+    val soundsRejectedBy: String? = null,
 ) {
     val needsUpdate get() = version > sentVersion
+    val hasSounds get() = sounds.isNotEmpty()
 }
 
 /**
  * Guarda los stickers en la memoria interna de la app:
- * files/packs/index.json y files/packs/<id>/<sticker>.webp + tray.png
+ * files/packs/index.json y files/packs/<id>/<sticker>.webp (+ .m4a) + tray.png
  */
 class StickerStore(context: Context) {
 
@@ -33,14 +41,17 @@ class StickerStore(context: Context) {
     fun stickerFile(packId: String, name: String) = File(packDir(packId), name)
     fun trayFile(packId: String) = File(packDir(packId), TRAY)
 
-    @Synchronized
-    fun packs(): List<Pack> {
+    fun packs(): List<Pack> = synchronized(LOCK) { readPacks() }
+
+    private fun readPacks(): List<Pack> {
         if (!index.exists()) return emptyList()
-        return runCatching {
-            val arr = JSONArray(index.readText())
-            List(arr.length()) { i ->
+        val arr = runCatching { JSONArray(index.readText()) }.getOrElse { return emptyList() }
+        // Un pack dañado no esconde los demás.
+        return (0 until arr.length()).mapNotNull { i ->
+            runCatching {
                 val o = arr.getJSONObject(i)
                 val st = o.getJSONArray("stickers")
+                val snd = o.optJSONObject("sounds")
                 Pack(
                     id = o.getString("id"),
                     name = o.getString("name"),
@@ -48,20 +59,23 @@ class StickerStore(context: Context) {
                     version = o.getInt("version"),
                     stickers = List(st.length()) { st.getString(it) },
                     sentVersion = o.optInt("sentVersion", 0),
+                    sounds = snd?.keys()?.asSequence()?.associateWith { snd.getString(it) } ?: emptyMap(),
+                    soundsRejectedBy = o.optString("soundsRejectedBy").ifEmpty { null },
                 )
-            }
-        }.getOrDefault(emptyList())
+            }.getOrNull()
+        }
     }
 
-    @Synchronized
-    fun add(bytes: ByteArray, animated: Boolean): Pack {
+    fun add(bytes: ByteArray, animated: Boolean, sound: ByteArray? = null): Pack = synchronized(LOCK) { addLocked(bytes, animated, sound) }
+
+    private fun addLocked(bytes: ByteArray, animated: Boolean, sound: ByteArray?): Pack {
         val packs = packs().toMutableList()
         var pack = packs.lastOrNull { it.animated == animated && it.stickers.size < MAX_PER_PACK }
         if (pack == null) {
             val n = packs.count { it.animated == animated } + 1
             pack = Pack(
                 id = "stix_${if (animated) "a" else "s"}_${System.currentTimeMillis()}",
-                name = if (animated) "Stix animados $n" else "Stix $n",
+                name = if (animated) "Animados $n" else "Stickers $n",
                 animated = animated,
                 version = 0,
                 stickers = emptyList(),
@@ -69,41 +83,65 @@ class StickerStore(context: Context) {
             packs += pack
         }
         packDir(pack.id).mkdirs()
-        val name = "s${System.currentTimeMillis()}.webp"
+        val stamp = System.currentTimeMillis()
+        val name = "s$stamp.webp"
         stickerFile(pack.id, name).writeBytes(bytes)
+        val soundName = sound?.let { "s$stamp.m4a".also { n -> stickerFile(pack.id, n).writeBytes(it) } }
 
-        val updated = pack.copy(version = pack.version + 1, stickers = pack.stickers + name)
+        val updated = pack.copy(
+            version = pack.version + 1,
+            stickers = pack.stickers + name,
+            sounds = if (soundName != null) pack.sounds + (name to soundName) else pack.sounds,
+        )
         packs[packs.indexOfFirst { it.id == updated.id }] = updated
         if (!trayFile(updated.id).exists()) makeTray(updated)
         write(packs)
         return updated
     }
 
-    @Synchronized
-    fun delete(packId: String, name: String) {
+    fun delete(packId: String, name: String) = synchronized(LOCK) { deleteLocked(packId, name) }
+
+    private fun deleteLocked(packId: String, name: String) {
         val packs = packs().toMutableList()
         val i = packs.indexOfFirst { it.id == packId }
         if (i < 0) return
         val pack = packs[i]
-        stickerFile(pack.id, name).delete()
         val remaining = pack.stickers - name
+        // Primero el índice y después los archivos: así nunca queda listado un archivo que no existe.
         if (remaining.isEmpty()) {
-            packDir(pack.id).deleteRecursively()
             packs.removeAt(i)
+            write(packs)
+            packDir(pack.id).deleteRecursively()
         } else {
-            val updated = pack.copy(version = pack.version + 1, stickers = remaining)
+            val updated = pack.copy(version = pack.version + 1, stickers = remaining, sounds = pack.sounds - name)
             packs[i] = updated
+            write(packs)
+            stickerFile(pack.id, name).delete()
+            pack.sounds[name]?.let { stickerFile(pack.id, it).delete() }
             if (pack.stickers.firstOrNull() == name) makeTray(updated)
         }
-        write(packs)
     }
 
-    @Synchronized
-    fun markSent(packId: String) {
+    /** Cambia el nombre que muestra WhatsApp. Devuelve false si el nombre no sirve. */
+    fun rename(packId: String, newName: String): Boolean {
+        val clean = cleanName(newName) ?: return false
+        update(packId) { if (it.name == clean) it else it.copy(name = clean, version = it.version + 1) }
+        return true
+    }
+
+    fun markSent(packId: String) = update(packId) { it.copy(sentVersion = it.version) }
+
+    /** WhatsApp [whatsAppVersion] rechazó el pack con sonidos: se entrega sin ellos y con versión nueva. */
+    fun rejectSounds(packId: String, whatsAppVersion: String) =
+        update(packId) { it.copy(soundsRejectedBy = whatsAppVersion, version = it.version + 1) }
+
+    private fun update(packId: String, change: (Pack) -> Pack) = synchronized(LOCK) { updateLocked(packId, change) }
+
+    private fun updateLocked(packId: String, change: (Pack) -> Pack) {
         val packs = packs().toMutableList()
         val i = packs.indexOfFirst { it.id == packId }
         if (i < 0) return
-        packs[i] = packs[i].copy(sentVersion = packs[i].version)
+        packs[i] = change(packs[i])
         write(packs)
     }
 
@@ -130,17 +168,29 @@ class StickerStore(context: Context) {
                     .put("version", p.version)
                     .put("stickers", JSONArray(p.stickers))
                     .put("sentVersion", p.sentVersion)
+                    .put("sounds", JSONObject(p.sounds))
+                    .put("soundsRejectedBy", p.soundsRejectedBy ?: "")
             )
         }
         val tmp = File(root, "index.json.tmp")
         tmp.writeText(arr.toString())
-        tmp.renameTo(index)
+        if (!tmp.renameTo(index)) {
+            tmp.copyTo(index, overwrite = true)
+            tmp.delete()
+        }
     }
 
     companion object {
+        /** La app y el proveedor que lee WhatsApp tienen cada uno su StickerStore: comparten este candado. */
+        private val LOCK = Any()
+
         const val TRAY = "tray.png"
         const val TRAY_SIZE = 96
         const val MAX_PER_PACK = 30
         const val MIN_PER_PACK = 3
+        const val MAX_NAME = 128
+
+        fun cleanName(raw: String): String? =
+            raw.replace(Regex("\\s+"), " ").trim().take(MAX_NAME).ifEmpty { null }
     }
 }

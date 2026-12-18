@@ -5,6 +5,10 @@ import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
 import android.widget.ImageView
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -30,8 +34,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -52,19 +63,24 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PointMode
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import cl.andradereyes.stix.Busy
+import cl.andradereyes.stix.Notice
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
-import kotlin.math.cos
-import kotlin.math.sin
 
 /** Fondo de cuadritos para que se note qué parte del sticker es transparente. */
 fun Modifier.checkerboard(light: Color, dark: Color, cell: Dp = 12.dp): Modifier = drawBehind {
@@ -99,36 +115,90 @@ fun Modifier.shimmer(): Modifier = composed {
     }
 }
 
-/** Fondo con manchas de color suaves que se mueven lento, con los colores del tema. */
+/** Fondo de papel: color del tema con una trama de puntitos muy suave. */
 @Composable
-fun AuroraBackground(modifier: Modifier = Modifier) {
+fun PaperBackground(modifier: Modifier = Modifier) {
     val c = MaterialTheme.colorScheme
-    val blobs = listOf(c.primaryContainer, c.tertiaryContainer, c.secondaryContainer)
-    val phase by rememberInfiniteTransition(label = "aurora").animateFloat(
-        initialValue = 0f,
-        targetValue = (2 * Math.PI).toFloat(),
-        animationSpec = infiniteRepeatable(tween(24_000, easing = LinearEasing)),
-        label = "phase",
-    )
+    val dot = c.onSurface.copy(alpha = 0.045f)
     Canvas(modifier.fillMaxSize().background(c.surface)) {
-        val w = size.width
-        val h = size.height
-        val anchors = listOf(Offset(0.15f, 0.08f), Offset(0.9f, 0.3f), Offset(0.3f, 0.75f))
-        anchors.forEachIndexed { i, a ->
-            val p = phase + i * 2.1f
-            val center = Offset(w * (a.x + 0.08f * cos(p)), h * (a.y + 0.05f * sin(p)))
-            val r = w * 0.75f
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(blobs[i].copy(alpha = 0.55f), Color.Transparent),
-                    center = center,
-                    radius = r,
-                ),
-                radius = r,
-                center = center,
-            )
+        val step = 6.dp.toPx()
+        val points = ArrayList<Offset>()
+        var y = step / 2
+        while (y < size.height) {
+            var x = step / 2
+            while (x < size.width) {
+                points += Offset(x, y)
+                x += step
+            }
+            y += step
+        }
+        drawPoints(points, PointMode.Points, dot, strokeWidth = 1.2.dp.toPx(), cap = StrokeCap.Round)
+    }
+}
+
+/**
+ * Aviso corto abajo, sobre la barra. Se va solo o al tocarlo. Los avisos se muestran de a uno.
+ */
+@Composable
+fun NoticeHost(notices: Flow<Notice>, modifier: Modifier = Modifier) {
+    val queue = remember { Channel<Notice>(Channel.UNLIMITED) }
+    var current by remember { mutableStateOf<Notice?>(null) }
+    var visible by remember { mutableStateOf(false) }
+    val dismiss = remember { Channel<Unit>(Channel.CONFLATED) }
+    LaunchedEffect(notices) { notices.collect { queue.send(it) } }
+    LaunchedEffect(Unit) {
+        for (n in queue) {
+            while (dismiss.tryReceive().isSuccess) Unit
+            current = n
+            visible = true
+            withTimeoutOrNull(NOTICE_MS + n.text.length * 25L) { dismiss.receive() }
+            visible = false
+            delay(220)
         }
     }
+    val c = MaterialTheme.colorScheme
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 } + scaleIn(tween(220), 0.92f),
+        exit = fadeOut(tween(160)) + slideOutVertically(tween(200)) { it / 2 },
+        modifier = modifier,
+    ) {
+        val n = current ?: return@AnimatedVisibility
+        Surface(
+            shape = CircleShape,
+            color = c.inverseSurface,
+            contentColor = c.inverseOnSurface,
+            shadowElevation = 8.dp,
+            modifier = Modifier
+                .widthIn(max = 480.dp)
+                .clip(CircleShape)
+                .clickable { dismiss.trySend(Unit) },
+        ) {
+            Row(
+                Modifier.padding(start = 12.dp, end = 18.dp, top = 10.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    if (n.ok) Icons.Rounded.CheckCircle else Icons.Rounded.Info,
+                    contentDescription = null,
+                    tint = noticeTint(n.ok, onDark = c.inverseSurface.luminance() < 0.5f),
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(n.text, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+private const val NOTICE_MS = 2_000L
+
+/** Verde hoja si salió bien, madera si es un aviso; en el tono que se lee sobre el fondo de la píldora. */
+private fun noticeTint(ok: Boolean, onDark: Boolean): Color = when {
+    ok && onDark -> Color(0xFF9CC58F)
+    ok -> Color(0xFF4F8A4A)
+    onDark -> Color(0xFFD9B38C)
+    else -> Color(0xFF9A6B3F)
 }
 
 /** Tres "stickers" que saltan y giran: el indicador de carga de la app. */

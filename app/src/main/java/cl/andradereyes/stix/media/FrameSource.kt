@@ -20,6 +20,9 @@ interface FrameSource : AutoCloseable {
     /** El bitmap devuelto puede reutilizarse en la siguiente llamada. */
     fun frameAt(ms: Long): Bitmap
 
+    /** Archivo de video con su pista de sonido, si la tiene. */
+    val audioFile: File? get() = null
+
     override fun close() {}
 }
 
@@ -30,8 +33,9 @@ class StillSource(private val bitmap: Bitmap) : FrameSource {
     override fun frameAt(ms: Long) = bitmap
 }
 
-class VideoSource(file: File) : FrameSource {
+class VideoSource(private val file: File) : FrameSource {
     private val mmr = MediaMetadataRetriever().apply { setDataSource(file.absolutePath) }
+    override val audioFile: File? by lazy { file.takeIf { AudioClip.hasAudio(it) } }
     override val durationMs: Long =
         mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
     private val first: Bitmap = grab(0)

@@ -77,8 +77,19 @@ class StickerContentProvider : ContentProvider() {
     }
 
     private fun stickersCursor(pack: Pack?): Cursor {
-        val c = MatrixCursor(arrayOf("sticker_file_name", "sticker_emoji", "sticker_accessibility_text"))
-        pack?.stickers?.forEach { c.addRow(arrayOf<Any>(it, "✨", "Sticker")) }
+        val ctx = context
+        // Si un solo sonido falla, WhatsApp rechaza el pack entero: la columna solo va cuando quien
+        // pregunta puede con ella y el pack no fue rechazado antes con sonidos.
+        val withSounds = pack != null && ctx != null && WhatsApp.soundsFor(ctx, callingPackage, pack)
+        val columns = mutableListOf("sticker_file_name", "sticker_emoji", "sticker_accessibility_text")
+        if (withSounds) columns += "sticker_sound_file_name"
+        val c = MatrixCursor(columns.toTypedArray())
+        pack?.stickers?.forEach { name ->
+            val sound = pack.sounds[name]?.takeIf { withSounds && store.stickerFile(pack.id, it).exists() }
+            val row = mutableListOf<Any?>(name, "✨", if (sound != null) "Sticker con sonido" else "Sticker")
+            if (withSounds) row += sound
+            c.addRow(row.toTypedArray())
+        }
         return c
     }
 
@@ -98,7 +109,11 @@ class StickerContentProvider : ContentProvider() {
         CODE_METADATA -> "vnd.android.cursor.dir/vnd.$authority.$METADATA"
         CODE_METADATA_SINGLE -> "vnd.android.cursor.item/vnd.$authority.$METADATA"
         CODE_STICKERS -> "vnd.android.cursor.dir/vnd.$authority.$STICKERS"
-        CODE_ASSET -> if (uri.lastPathSegment == StickerStore.TRAY) "image/png" else "image/webp"
+        CODE_ASSET -> when {
+            uri.lastPathSegment == StickerStore.TRAY -> "image/png"
+            uri.lastPathSegment?.endsWith(".m4a") == true -> "audio/mp4"
+            else -> "image/webp"
+        }
         else -> null
     }
 

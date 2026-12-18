@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -27,8 +28,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
+import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -36,18 +40,19 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
@@ -59,6 +64,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,40 +74,57 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import cl.andradereyes.stix.Saved
 import cl.andradereyes.stix.data.Pack
 import cl.andradereyes.stix.data.StickerStore
 import java.io.File
+import kotlin.math.roundToInt
 
-private const val COLUMNS = 4
+/** Ancho mínimo de una tarjeta de pack: en tablet o en horizontal caben varias columnas. */
+private val PACK_MIN_WIDTH = 340.dp
+
+/** Tamaño ideal de cada sticker en la cuadrícula de un pack. */
+private val CELL_TARGET = 76.dp
 
 @Composable
 fun HomeScreen(
     packs: List<Pack>,
     added: Set<String>,
+    saved: Saved?,
     fileOf: (Pack, String) -> File,
     onLink: (String) -> Unit,
     onPick: () -> Unit,
     onEmptyClipboard: () -> Unit,
     onAdd: (Pack) -> Unit,
     onDelete: (Pack, String) -> Unit,
+    onRename: (Pack, String) -> Unit,
+    onDismissSaved: () -> Unit,
 ) {
     var preview by remember { mutableStateOf<Pair<Pack, String>?>(null) }
+    var renaming by remember { mutableStateOf<Pack?>(null) }
     val bars = WindowInsets.systemBars.asPaddingValues()
 
     Box(Modifier.fillMaxSize()) {
-        AuroraBackground()
+        PaperBackground()
 
-        LazyColumn(
+        LazyVerticalStaggeredGrid(
+            columns = StaggeredGridCells.Adaptive(PACK_MIN_WIDTH),
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
                 start = 16.dp,
@@ -109,10 +132,11 @@ fun HomeScreen(
                 top = bars.calculateTopPadding() + 16.dp,
                 bottom = bars.calculateBottomPadding() + 120.dp,
             ),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalItemSpacing = 14.dp,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             if (packs.isEmpty()) {
-                item(key = "empty") { EmptyState() }
+                item(key = "empty", span = StaggeredGridItemSpan.FullLine) { EmptyState() }
             }
             items(packs.asReversed(), key = { it.id }) { pack ->
                 PackCard(
@@ -121,6 +145,7 @@ fun HomeScreen(
                     fileOf = fileOf,
                     onAdd = { onAdd(pack) },
                     onOpen = { name -> preview = pack to name },
+                    onRename = { renaming = pack },
                 )
             }
         }
@@ -133,18 +158,47 @@ fun HomeScreen(
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .widthIn(max = 560.dp),
         )
     }
 
     preview?.let { (pack, name) ->
         StickerSheet(
             file = fileOf(pack, name),
+            hasSound = name in pack.sounds,
             onDismiss = { preview = null },
             onDelete = {
                 preview = null
                 onDelete(pack, name)
             },
+        )
+    }
+
+    renaming?.let { pack ->
+        NameSheet(
+            pack = pack,
+            sticker = null,
+            fileOf = fileOf,
+            onDone = { name ->
+                onRename(pack, name)
+                renaming = null
+            },
+            onDismiss = { renaming = null },
+        )
+    }
+
+    // Recién creado: se puede dejar el nombre del pack como está o cambiarlo.
+    saved?.let { s ->
+        NameSheet(
+            pack = s.pack,
+            sticker = s.sticker,
+            fileOf = fileOf,
+            onDone = { name ->
+                onRename(s.pack, name)
+                onDismissSaved()
+            },
+            onDismiss = onDismissSaved,
         )
     }
 }
@@ -169,8 +223,8 @@ private fun InputDock(
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(32.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
-        shadowElevation = 16.dp,
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        shadowElevation = 10.dp,
     ) {
         Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Row(
@@ -178,7 +232,7 @@ private fun InputDock(
                     .weight(1f)
                     .height(52.dp)
                     .clip(RoundedCornerShape(26.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                     .padding(start = 16.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -255,14 +309,6 @@ private fun EmptyState() {
         }
         Spacer(Modifier.height(28.dp))
         Text("Tu primer sticker", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "Pega un link abajo, elige una foto o comparte directo desde X o Instagram",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.padding(horizontal = 40.dp),
-        )
     }
 }
 
@@ -273,72 +319,81 @@ private fun PackCard(
     fileOf: (Pack, String) -> File,
     onAdd: () -> Unit,
     onOpen: (String) -> Unit,
+    onRename: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(28.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.88f),
+        shape = RoundedCornerShape(26.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        shadowElevation = 1.dp,
         modifier = Modifier.fillMaxWidth().animateContentSize(),
     ) {
-        Column(Modifier.padding(14.dp)) {
-            PackHeader(pack, added, onAdd)
-            Spacer(Modifier.height(12.dp))
-            pack.stickers.asReversed().chunked(COLUMNS).forEach { row ->
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+        Column(Modifier.padding(12.dp)) {
+            PackHeader(pack, added, onAdd, onRename)
+            Spacer(Modifier.height(10.dp))
+            StickerGrid(pack, fileOf, onOpen)
+        }
+    }
+}
+
+/** Cuadrícula que pone más o menos stickers por fila según el ancho disponible. */
+@Composable
+private fun StickerGrid(pack: Pack, fileOf: (Pack, String) -> File, onOpen: (String) -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val gap = 7.dp
+        val columns = columnsFor(maxWidth, gap)
+        Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+            pack.stickers.asReversed().chunked(columns).forEach { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
                     row.forEach { name ->
-                        StickerCell(file = fileOf(pack, name), onClick = { onOpen(name) }, modifier = Modifier.weight(1f))
+                        StickerCell(
+                            file = fileOf(pack, name),
+                            hasSound = name in pack.sounds,
+                            onClick = { onOpen(name) },
+                            modifier = Modifier.weight(1f),
+                        )
                     }
-                    repeat(COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
+                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }
     }
 }
 
+private fun columnsFor(width: Dp, gap: Dp): Int =
+    ((width + gap) / (CELL_TARGET + gap)).roundToInt().coerceIn(4, 8)
+
 @Composable
-private fun PackHeader(pack: Pack, added: Boolean, onAdd: () -> Unit) {
+private fun PackHeader(pack: Pack, added: Boolean, onAdd: () -> Unit, onRename: () -> Unit) {
     val n = pack.stickers.size
-    Row(Modifier.fillMaxWidth().padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.primaryContainer),
-            contentAlignment = Alignment.Center,
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClick = onRename)
+                .padding(horizontal = 6.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                if (pack.animated) Icons.Rounded.Movie else Icons.Rounded.Image,
-                contentDescription = if (pack.animated) "Animados" else "Fijos",
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(20.dp),
-            )
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(pack.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Text(
-                "$n de ${StickerStore.MAX_PER_PACK}",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                pack.name,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                Icons.Rounded.Edit,
+                contentDescription = "Cambiar nombre",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                modifier = Modifier.size(16.dp),
             )
         }
+        Spacer(Modifier.width(8.dp))
         when {
             // WhatsApp exige mínimo 3 stickers por pack: los puntos muestran cuánto falta.
-            n < StickerStore.MIN_PER_PACK -> Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(end = 8.dp),
-            ) {
-                repeat(StickerStore.MIN_PER_PACK) { i ->
-                    Box(
-                        Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (i < n) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.surfaceVariant
-                            )
-                    )
-                }
-            }
+            n < StickerStore.MIN_PER_PACK -> ProgressDots(n, Modifier.padding(end = 8.dp))
             added && pack.needsUpdate -> {
                 // Pulso suave para que se note que hay cambios por mandar.
                 val pulse by rememberInfiniteTransition(label = "pulse").animateFloat(
@@ -378,27 +433,64 @@ private fun PackHeader(pack: Pack, added: Boolean, onAdd: () -> Unit) {
 }
 
 @Composable
-private fun StickerCell(file: File, onClick: () -> Unit, modifier: Modifier = Modifier) {
+private fun ProgressDots(n: Int, modifier: Modifier = Modifier) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = modifier) {
+        repeat(StickerStore.MIN_PER_PACK) { i ->
+            Box(
+                Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (i < n) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.surfaceVariant
+                    )
+            )
+        }
+    }
+}
+
+@Composable
+private fun StickerCell(file: File, hasSound: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(20.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.6f))
+            .clip(RoundedCornerShape(18.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .clickable(onClick = onClick)
             .padding(6.dp),
     ) {
         StickerImage(file, Modifier.fillMaxSize())
+        if (hasSound) SoundBadge(Modifier.align(Alignment.BottomEnd).offset(x = 3.dp, y = 3.dp))
+    }
+}
+
+@Composable
+private fun SoundBadge(modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .size(18.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.onSurface),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.AutoMirrored.Rounded.VolumeUp,
+            contentDescription = "Con sonido",
+            tint = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.size(11.dp),
+        )
     }
 }
 
 /** Vista grande de un sticker, con la opción de borrarlo. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun StickerSheet(file: File, onDismiss: () -> Unit, onDelete: () -> Unit) {
+private fun StickerSheet(file: File, hasSound: Boolean, onDismiss: () -> Unit, onDelete: () -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
     ) {
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp),
@@ -407,6 +499,7 @@ private fun StickerSheet(file: File, onDismiss: () -> Unit, onDelete: () -> Unit
             val c = MaterialTheme.colorScheme
             Box(
                 Modifier
+                    .widthIn(max = 360.dp)
                     .fillMaxWidth(0.8f)
                     .aspectRatio(1f)
                     .clip(RoundedCornerShape(28.dp))
@@ -414,6 +507,7 @@ private fun StickerSheet(file: File, onDismiss: () -> Unit, onDelete: () -> Unit
                     .padding(12.dp)
             ) {
                 StickerImage(file, Modifier.fillMaxSize())
+                if (hasSound) SoundBadge(Modifier.align(Alignment.BottomEnd))
             }
             Spacer(Modifier.height(20.dp))
             Button(
@@ -422,11 +516,100 @@ private fun StickerSheet(file: File, onDismiss: () -> Unit, onDelete: () -> Unit
                     containerColor = if (confirm) c.error else c.errorContainer,
                     contentColor = if (confirm) c.onError else c.onErrorContainer,
                 ),
-                modifier = Modifier.fillMaxWidth().height(52.dp),
+                modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth().height(52.dp),
             ) {
                 Icon(Icons.Rounded.Delete, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text(if (confirm) "Toca otra vez para borrar" else "Borrar")
+                Text(if (confirm) "¿Borrar?" else "Borrar")
+            }
+        }
+    }
+}
+
+/**
+ * Nombre del pack que se ve en WhatsApp. Sale al terminar un sticker (con el sticker arriba)
+ * o al tocar el nombre de un pack.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NameSheet(
+    pack: Pack,
+    sticker: String?,
+    fileOf: (Pack, String) -> File,
+    onDone: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var value by remember(pack.id) {
+        mutableStateOf(TextFieldValue(pack.name, TextRange(0, pack.name.length)))
+    }
+    val focus = remember { FocusRequester() }
+    // Al renombrar a propósito se abre el teclado; al terminar un sticker no, para no tapar nada.
+    if (sticker == null) LaunchedEffect(Unit) { focus.requestFocus() }
+    fun done() = onDone(StickerStore.cleanName(value.text) ?: pack.name)
+
+    ModalBottomSheet(
+        onDismissRequest = { if (sticker != null) done() else onDismiss() },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            val c = MaterialTheme.colorScheme
+            if (sticker != null) {
+                Box(
+                    Modifier
+                        .size(132.dp)
+                        .clip(RoundedCornerShape(28.dp))
+                        .checkerboard(c.surfaceContainerHigh, c.surfaceContainerHighest)
+                        .padding(10.dp)
+                ) {
+                    StickerImage(fileOf(pack, sticker), Modifier.fillMaxSize())
+                    if (sticker in pack.sounds) SoundBadge(Modifier.align(Alignment.BottomEnd))
+                }
+                if (pack.stickers.size < StickerStore.MIN_PER_PACK) {
+                    ProgressDots(pack.stickers.size, Modifier.padding(top = 14.dp))
+                }
+                Spacer(Modifier.height(18.dp))
+            }
+            Row(
+                Modifier.widthIn(max = 480.dp).fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    Modifier
+                        .weight(1f)
+                        .height(52.dp)
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(c.surfaceContainerHigh)
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Rounded.Edit, contentDescription = null, tint = c.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
+                    BasicTextField(
+                        value = value,
+                        onValueChange = { if (it.text.length <= StickerStore.MAX_NAME) value = it },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.titleMedium.copy(color = c.onSurface),
+                        cursorBrush = SolidColor(c.primary),
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.Sentences,
+                            imeAction = ImeAction.Done,
+                        ),
+                        keyboardActions = KeyboardActions(onDone = { done() }),
+                        modifier = Modifier.weight(1f).focusRequester(focus),
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                FilledIconButton(onClick = { done() }, modifier = Modifier.size(52.dp)) {
+                    Icon(Icons.Rounded.Check, contentDescription = "Listo")
+                }
             }
         }
     }

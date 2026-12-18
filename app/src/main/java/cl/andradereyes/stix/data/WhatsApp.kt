@@ -19,6 +19,35 @@ object WhatsApp {
         }
     }
 
+    private const val CONSUMER = "com.whatsapp"
+    private val SOUNDS_FROM = listOf(2, 26, 48, 10)
+
+    /** Versión instalada de una app de WhatsApp, o null si no está. */
+    fun version(ctx: Context, pkg: String = CONSUMER): String? = try {
+        ctx.packageManager.getPackageInfo(pkg, 0).versionName
+    } catch (e: PackageManager.NameNotFoundException) {
+        null
+    }
+
+    /**
+     * Si a [caller] le conviene recibir sonidos de este pack. Solo WhatsApp normal desde 2.26.48.10;
+     * WhatsApp Business rechaza los packs con sonido, y si una versión ya rechazó este pack, tampoco.
+     */
+    fun soundsFor(ctx: Context, caller: String?, pack: Pack): Boolean {
+        if (!pack.hasSounds || caller != CONSUMER) return false
+        val v = version(ctx, CONSUMER) ?: return false
+        return supportsSounds(v) && v != pack.soundsRejectedBy
+    }
+
+    fun supportsSounds(versionName: String): Boolean {
+        val parts = versionName.split('.').map { p -> p.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
+        for (i in SOUNDS_FROM.indices) {
+            val a = parts.getOrElse(i) { 0 }
+            if (a != SOUNDS_FROM[i]) return a > SOUNDS_FROM[i]
+        }
+        return true
+    }
+
     /** Intent oficial para agregar (o actualizar) un pack. null si WhatsApp no está instalado. */
     fun addIntent(ctx: Context, pack: Pack): Intent? {
         val pkg = installed(ctx).firstOrNull() ?: return null
